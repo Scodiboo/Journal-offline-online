@@ -44,6 +44,39 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Ensure columns exist even if an older public.profiles table already existed in this project
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS username text,
+  ADD COLUMN IF NOT EXISTS display_name text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS avatar_type text NOT NULL DEFAULT 'emoji',
+  ADD COLUMN IF NOT EXISTS avatar_value text NOT NULL DEFAULT '🎓',
+  ADD COLUMN IF NOT EXISTS school_course text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS company text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS supervisor_name text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS privacy_settings jsonb NOT NULL DEFAULT '{
+    "show_hours": true,
+    "show_days": true,
+    "show_attendance": true,
+    "show_skills": true,
+    "show_company": true,
+    "hide_online": false,
+    "opt_in_leaderboard": true
+  }'::jsonb,
+  ADD COLUMN IF NOT EXISTS required_hours numeric(7,2) NOT NULL DEFAULT 486,
+  ADD COLUMN IF NOT EXISTS start_date date,
+  ADD COLUMN IF NOT EXISTS hours_rendered numeric(8,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS days_worked integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS attendance_rate numeric(5,2) NOT NULL DEFAULT 100,
+  ADD COLUMN IF NOT EXISTS current_streak integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS longest_streak integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS top_skills jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS badges jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS is_online boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+
 CREATE INDEX IF NOT EXISTS idx_profiles_username ON public.profiles (username);
 CREATE INDEX IF NOT EXISTS idx_profiles_company ON public.profiles (company);
 CREATE INDEX IF NOT EXISTS idx_profiles_school ON public.profiles (school_course);
@@ -64,6 +97,20 @@ CREATE TABLE IF NOT EXISTS public.ojt_settings (
   setup_completed boolean NOT NULL DEFAULT false,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.ojt_settings
+  ADD COLUMN IF NOT EXISTS required_hours numeric(7,2) NOT NULL DEFAULT 486,
+  ADD COLUMN IF NOT EXISTS start_date date,
+  ADD COLUMN IF NOT EXISTS target_end_date date,
+  ADD COLUMN IF NOT EXISTS time_in text NOT NULL DEFAULT '08:00',
+  ADD COLUMN IF NOT EXISTS time_out text NOT NULL DEFAULT '17:00',
+  ADD COLUMN IF NOT EXISTS lunch_minutes integer NOT NULL DEFAULT 60,
+  ADD COLUMN IF NOT EXISTS working_days jsonb NOT NULL DEFAULT '[1,2,3,4,5]'::jsonb,
+  ADD COLUMN IF NOT EXISTS holidays jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS reminder_time text NOT NULL DEFAULT '16:45',
+  ADD COLUMN IF NOT EXISTS reminder_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS setup_completed boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 -- 4. JOURNAL ENTRIES TABLE (Private by default; never readable by peers unless explicitly shared)
 CREATE TABLE IF NOT EXISTS public.journal_entries (
@@ -238,6 +285,7 @@ REVOKE ALL ON FUNCTION public.get_login_email_by_username(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_login_email_by_username(text) TO anon, authenticated;
 
 -- Privacy-enforcing Student Directory RPC (masks fields based on each student's privacy_settings)
+DROP FUNCTION IF EXISTS public.get_student_directory();
 CREATE OR REPLACE FUNCTION public.get_student_directory()
 RETURNS TABLE (
   id uuid,

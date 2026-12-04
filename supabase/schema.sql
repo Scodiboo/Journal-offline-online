@@ -395,4 +395,6 @@ BEGIN
   ) THEN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
   END IF;
+EXCEPTION WHEN OTHERS THEN
+  NULL;
 END $$;

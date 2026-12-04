@@ -480,6 +480,11 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
   color: var(--text-muted);
 }
 
+.divider-section {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+
 .pin-input {
   text-align: center;
   font-family: var(--font-mono);

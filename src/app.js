@@ -98,7 +98,8 @@ const state = {
   settingsSubTab: 'profile', // 'profile' | 'schedule' | 'reports' | 'extras' | 'cloud'
   theme: 'light',
   pinLocked: false,
-  authMode: 'login', // 'login' | 'signup'
+  authMode: 'login', // 'login' | 'signup' | 'reset' | 'recovery'
+  localAccountsHint: [],
   whatIf: { extraHours: 0, missedDays: 0 },
   timer: null, // { startedAtMs, date, timeIn, breakMinutes }
   timerInterval: null,
@@ -522,9 +523,208 @@ async function handleSignOut() {
   render();
 }
 
+async function handleCloudPasswordReset(formEl) {
+  const fd = new FormData(formEl);
+  const identifier = String(fd.get('identifier') || '').trim().toLowerCase();
+  if (!identifier) {
+    showToast('Enter your username or email.', 'error');
+    return;
+  }
+  const sb = getSupabase();
+  if (!sb || !navigator.onLine) {
+    showToast('Connect to the internet and configure Supabase to send a cloud reset email.', 'error');
+    return;
+  }
+  try {
+    let targetEmail = identifier;
+    if (!identifier.includes('@')) {
+      const { data: resolved } = await sb.rpc('get_login_email_by_username', {
+        p_username: normalizeUsername(identifier)
+      });
+      if (!resolved) {
+        showToast('No cloud account found with that username.', 'error');
+        return;
+      }
+      targetEmail = resolved;
+    }
+    if (targetEmail.endsWith('@students.ojtjournal.local')) {
+      showToast('This username was created without a real email. Reset its password in Supabase Dashboard → Authentication → Users.', 'info');
+      return;
+    }
+    const { error } = await sb.auth.resetPasswordForEmail(targetEmail, {
+      redirectTo: window.location.origin
+    });
+    if (error) throw error;
+    showToast('Password reset link sent! Check your email inbox.', 'success');
+  } catch (err) {
+    showToast(err.message || 'Could not send password reset email.', 'error');
+  }
+}
+
+async function handleRecoveryNewPassword(formEl) {
+  const fd = new FormData(formEl);
+  const password = String(fd.get('password') || '');
+  const confirm = String(fd.get('confirm_password') || '');
+  if (password.length < 6) {
+    showToast('Password must be at least 6 characters.', 'error');
+    return;
+  }
+  if (password !== confirm) {
+    showToast('Passwords do not match.', 'error');
+    return;
+  }
+  const sb = getSupabase();
+  if (!sb) {
+    showToast('Supabase client is not configured.', 'error');
+    return;
+  }
+  try {
+    const { data, error } = await sb.auth.updateUser({ password });
+    if (error) throw error;
+    if (window.location.hash) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    if (data?.user) {
+      const user = { id: data.user.id, email: data.user.email, mode: 'supabase' };
+      await kvSet('active_session_user', user);
+      state.user = user;
+      state.authMode = 'login';
+      await loadUserWorkspace(user.id);
+      showToast('Password updated! You are signed in.', 'success');
+      render();
+    } else {
+      state.authMode = 'login';
+      showToast('Password updated! Please log in.', 'success');
+      render();
+    }
+  } catch (err) {
+    showToast(err.message || 'Could not update password.', 'error');
+  }
+}
+
+async function handleLocalPasswordReset(formEl) {
+  const fd = new FormData(formEl);
+  const username = normalizeUsername(fd.get('username'));
+  const newPass = String(fd.get('new_password') || '');
+  if (!username) {
+    showToast('Enter the username of the local account.', 'error');
+    return;
+  }
+  if (newPass.length < 6) {
+    showToast('New password must be at least 6 characters.', 'error');
+    return;
+  }
+  const localUsers = await dbGetAll('local_users');
+  const match = localUsers.find((u) => u.username === username);
+  if (!match) {
+    showToast(`No offline local account "@${username}" found on this device.`, 'error');
+    return;
+  }
+  openConfirm(
+    'Reset Local Password?',
+    `Set a new offline password for @${username} on this device? All saved journal entries remain untouched.`,
+    'Reset Password',
+    async () => {
+      const newSalt = uid();
+      const newHash = await hashSecret(newPass, newSalt);
+      await dbPut('local_users', { ...match, salt: newSalt, pass_hash: newHash });
+      const user = { id: match.id, email: match.email, mode: 'local' };
+      await kvSet('active_session_user', user);
+      state.user = user;
+      state.authMode = 'login';
+      await loadUserWorkspace(user.id);
+      showToast('Local password reset and signed in!', 'success');
+      render();
+    }
+  );
+}
+
 function renderAuthScreen() {
   const cloudReady = isCloudConfigured();
-  const isSignup = state.authMode === 'signup';
+  const mode = state.authMode;
+  const isSignup = mode === 'signup';
+  const isReset = mode === 'reset';
+  const isRecovery = mode === 'recovery';
+
+  if (isRecovery) {
+    return `
+      <div class="auth-shell">
+        <div class="auth-card">
+          <div class="auth-brand">
+            <div class="auth-logo" aria-hidden="true">🔑</div>
+            <div>
+              <h1>Set New Password</h1>
+              <p class="muted-text">Choose a new password for your cloud account</p>
+            </div>
+          </div>
+          <form id="recovery-password-form" class="stack-md">
+            <div class="field">
+              <label for="rec-pass">New Password</label>
+              <input id="rec-pass" name="password" type="password" minlength="6" placeholder="At least 6 characters" required autocomplete="new-password" />
+            </div>
+            <div class="field">
+              <label for="rec-confirm">Confirm New Password</label>
+              <input id="rec-confirm" name="confirm_password" type="password" minlength="6" placeholder="Repeat password" required autocomplete="new-password" />
+            </div>
+            <button type="submit" class="btn btn-primary btn-full">Update Password &amp; Sign In</button>
+          </form>
+          <div class="auth-footer">
+            <button type="button" class="link-btn" data-auth-mode="login">Back to Log In</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (isReset) {
+    const localList = state.localAccountsHint || [];
+    return `
+      <div class="auth-shell">
+        <div class="auth-card">
+          <div class="auth-brand">
+            <div class="auth-logo" aria-hidden="true">🔑</div>
+            <div>
+              <h1>Reset Password</h1>
+              <p class="muted-text">Recover your cloud or offline device account</p>
+            </div>
+          </div>
+
+          <form id="cloud-reset-form" class="stack-sm">
+            <strong>Cloud Account (Email Reset)</strong>
+            <div class="field">
+              <label for="reset-identifier">Username or Email</label>
+              <input id="reset-identifier" name="identifier" type="text" placeholder="you@university.edu or username" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-full">Send Reset Email</button>
+            <p class="field-hint">Signed up with a username only? Reset your password inside Supabase Dashboard → Authentication → Users.</p>
+          </form>
+
+          <div class="stack-sm divider-section">
+            <strong>Offline Account (This Device)</strong>
+            <p class="muted-text text-xs">
+              ${
+                localList.length
+                  ? `Saved offline usernames on this browser: ${localList.map((u) => `@${escapeHtml(u)}`).join(', ')}`
+                  : 'No offline-only accounts saved on this browser.'
+              }
+            </p>
+            <form id="local-reset-form" class="stack-sm">
+              <div class="grid-2">
+                <input name="username" type="text" placeholder="Username" required />
+                <input name="new_password" type="password" minlength="6" placeholder="New password" required />
+              </div>
+              <button type="submit" class="btn btn-secondary btn-full">Reset Local Password</button>
+            </form>
+          </div>
+
+          <div class="auth-footer">
+            <button type="button" class="link-btn" data-auth-mode="login">← Back to Log In</button>
+            <button type="button" class="link-btn" id="open-cloud-config-auth">Configure Cloud Sync</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   return `
     <div class="auth-shell">
@@ -556,7 +756,7 @@ function renderAuthScreen() {
               <span id="username-check-hint" class="field-hint">3–24 characters: letters, numbers, underscores</span>
             </div>
             <div class="field">
-              <label for="auth-email">Email <span class="muted-text">(optional for offline / username login)</span></label>
+              <label for="auth-email">Email <span class="muted-text">(recommended for password reset)</span></label>
               <input id="auth-email" name="email" type="email" placeholder="you@university.edu" autocomplete="email" />
             </div>
           `
@@ -575,6 +775,12 @@ function renderAuthScreen() {
           <button type="submit" class="btn btn-primary btn-full">
             ${isSignup ? 'Create Account & Start' : 'Log In'}
           </button>
+
+          ${
+            !isSignup
+              ? `<div class="center-text"><button type="button" class="link-btn" data-auth-mode="reset">Forgot username or password?</button></div>`
+              : ''
+          }
         </form>
 
         <div class="auth-footer">
@@ -608,6 +814,7 @@ function renderPinLockScreen() {
           <button type="submit" class="btn btn-primary btn-full">Unlock Journal</button>
         </form>
         <div class="auth-footer">
+          <button type="button" class="link-btn" id="pin-forgot-btn">Forgot PIN?</button>
           <button type="button" class="link-btn" id="pin-signout-btn">Switch Account</button>
         </div>
       </div>
@@ -2423,6 +2630,10 @@ function attachGlobalListeners() {
     const authModeBtn = target.closest('[data-auth-mode]');
     if (authModeBtn) {
       state.authMode = authModeBtn.getAttribute('data-auth-mode');
+      if (state.authMode === 'reset') {
+        const localUsers = await dbGetAll('local_users');
+        state.localAccountsHint = localUsers.map((u) => u.username).filter(Boolean);
+      }
       render();
       return;
     }
@@ -2437,6 +2648,22 @@ function attachGlobalListeners() {
     if (target.id === 'open-cloud-config-auth') {
       state.showCloudModal = true;
       renderOverlays();
+      return;
+    }
+
+    if (target.id === 'pin-forgot-btn') {
+      openConfirm(
+        'Clear Device PIN & Sign Out?',
+        'To protect your journal, resetting a forgotten PIN clears the device lock and signs you out so you can log back in with your password.',
+        'Clear PIN & Sign Out',
+        async () => {
+          if (state.user && state.settings) {
+            const nextSettings = { ...state.settings, pin_hash: null, updated_at: new Date().toISOString() };
+            await kvSet(`settings:${state.user.id}`, nextSettings);
+          }
+          await handleSignOut();
+        }
+      );
       return;
     }
 
@@ -2923,6 +3150,21 @@ function attachGlobalListeners() {
       return;
     }
 
+    if (form.id === 'cloud-reset-form') {
+      await handleCloudPasswordReset(form);
+      return;
+    }
+
+    if (form.id === 'local-reset-form') {
+      await handleLocalPasswordReset(form);
+      return;
+    }
+
+    if (form.id === 'recovery-password-form') {
+      await handleRecoveryNewPassword(form);
+      return;
+    }
+
     if (form.id === 'pin-unlock-form') {
       const fd = new FormData(form);
       const pin = String(fd.get('pin') || '');
@@ -3259,12 +3501,24 @@ async function bootstrap() {
     });
   }
 
-  // Restore session
+  // Restore session or detect Supabase password recovery redirect
   const savedUser = await kvGet('active_session_user', null);
   const sb = getSupabase();
+  const isRecoveryHash = window.location.hash.includes('type=recovery');
+
   if (sb) {
+    sb.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        state.user = null;
+        state.authMode = 'recovery';
+        render();
+      }
+    });
     const { data } = await sb.auth.getSession();
-    if (data?.session?.user) {
+    if (isRecoveryHash) {
+      state.user = null;
+      state.authMode = 'recovery';
+    } else if (data?.session?.user) {
       state.user = { id: data.session.user.id, email: data.session.user.email, mode: 'supabase' };
       await kvSet('active_session_user', state.user);
     } else if (savedUser) {

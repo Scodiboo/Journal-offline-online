@@ -11,9 +11,9 @@
 
 export const SUPABASE_CONFIG = {
   // Replace with your Supabase Project URL (e.g., "https://xyzcompany.supabase.co")
-  url: (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_SUPABASE_URL) || '',
+  url: (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_SUPABASE_URL) || 'https://xbfqnpxhtvyvzkstfcuu.supabase.co',
   // Replace with your Supabase Anon / Public Key
-  anonKey: (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_SUPABASE_ANON_KEY) || ''
+  anonKey: (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_SUPABASE_ANON_KEY) || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhiZnFucHhodHZ5dnprc3RmY3V1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzOTMwMzksImV4cCI6MjExMTk2OTAzOX0.HiUW7VIXZPK6fRB-w73zqJJbB8AVMGm3EtJyVHc7UuY'
 };
 
 const CONFIG_STORAGE_KEY = 'ojt_supabase_runtime_config';

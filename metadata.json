@@ -1,0 +1,6 @@
+{
+  "name": "OJT Digital Journal",
+  "description": "Offline-first PWA for On-the-Job Training students to track hours, log daily work, calculate finish dates, and connect with peers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

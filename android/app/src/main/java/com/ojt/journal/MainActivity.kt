@@ -23,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.webkit.WebViewAssetLoader
+import com.google.android.gms.ads.MobileAds // ADS (1/3)
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -62,6 +63,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        MobileAds.initialize(this) {} // ADS (2/3)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -83,6 +86,7 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 
             addJavascriptInterface(OjtAndroidBridge(this@MainActivity), "OjtAndroid")
+            addJavascriptInterface(OjtAdsBridge(this@MainActivity, this), "OjtAds") // ADS (3/3)
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(

@@ -8,8 +8,8 @@
  * 2. When online & Supabase is configured + signed in, `flushQueue()` pushes
  *    changes using upsert + last-write-wins (`updated_at`) and retries failed
  *    items with exponential backoff.
- * 3. Realtime Presence + 60-second heartbeat keeps the Community Directory live,
- *    while caching the last-loaded directory locally for offline viewing.
+ * 3. Private proof photos upload to and hydrate from the private `journal-proofs`
+ *    Supabase Storage bucket for personal multi-device backup & PDF export.
  */
 
 import { createClient } from '@supabase/supabase-js';
@@ -17,8 +17,6 @@ import { getSupabaseConfig } from './config.js';
 import { dbDelete, dbGetAll, dbPut, kvGet, kvSet, uid } from './db.js';
 
 let supabase = null;
-let realtimeChannel = null;
-let heartbeatTimer = null;
 let retryTimer = null;
 let isFlushing = false;
 let pendingFlushRequested = false;
@@ -88,8 +86,8 @@ export function isCloudConfigured() {
 export async function pruneSyncQueue(activeUserId = null) {
   const queue = await dbGetAll('sync_queue');
   for (const item of queue) {
-    const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
-    if (!activeUserId || !owner || owner !== activeUserId) {
+    const owner = item.owner_id || item.payload?.user_id || item.payload?.id;
+    if (item.table === 'connections' || !activeUserId || !owner || owner !== activeUserId) {
       await dbDelete('sync_queue', item.id);
     }
   }
@@ -134,7 +132,8 @@ export async function refreshQueueMetrics() {
   const queue = await dbGetAll('sync_queue');
   const activeItems = sessionUserId
     ? queue.filter((item) => {
-        const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
+        if (item.table === 'connections') return false;
+        const owner = item.owner_id || item.payload?.user_id || item.payload?.id;
         return owner === sessionUserId;
       })
     : [];
@@ -280,6 +279,7 @@ export async function flushSyncQueue(force = false) {
             cleanPayload.overtime_hours = Math.max(0, Number(cleanPayload.overtime_hours) || 0);
             cleanPayload.undertime_hours = Math.max(0, Number(cleanPayload.undertime_hours) || 0);
             cleanPayload.energy = Math.min(5, Math.max(1, Number(cleanPayload.energy) || 3));
+            cleanPayload.is_shared = false;
             cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
           } else if (item.table === 'ojt_settings') {
             delete cleanPayload.pin_hash; // Keep PIN lock strictly device-local
@@ -293,11 +293,9 @@ export async function flushSyncQueue(force = false) {
           } else if (item.table === 'contacts') {
             cleanPayload.user_id = sessionUser.id;
             cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
-          } else if (item.table === 'connections') {
-            cleanPayload.follower_id = sessionUser.id;
-            cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
           } else if (item.table === 'profiles') {
             cleanPayload.id = sessionUser.id;
+            cleanPayload.is_online = false;
             cleanPayload.start_date = emptyToNull(cleanPayload.start_date);
           }
 
@@ -361,13 +359,12 @@ export async function pullRemoteState(userId) {
 
   try {
     emitSyncState({ mode: 'syncing' });
-    const [profileRes, settingsRes, entriesRes, todosRes, contactsRes, connRes] = await Promise.all([
+    const [profileRes, settingsRes, entriesRes, todosRes, contactsRes] = await Promise.all([
       supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
       supabase.from('ojt_settings').select('*').eq('user_id', userId).maybeSingle(),
       supabase.from('journal_entries').select('*').eq('user_id', userId),
       supabase.from('todos').select('*').eq('user_id', userId),
-      supabase.from('contacts').select('*').eq('user_id', userId),
-      supabase.from('connections').select('*').eq('follower_id', userId)
+      supabase.from('contacts').select('*').eq('user_id', userId)
     ]);
 
     if (profileRes.data) {
@@ -389,7 +386,7 @@ export async function pullRemoteState(userId) {
 
     const mergeStore = async (storeName, remoteRows) => {
       if (!Array.isArray(remoteRows)) return;
-      const localRows = (await dbGetAll(storeName)).filter((r) => (r.user_id || r.follower_id) === userId);
+      const localRows = (await dbGetAll(storeName)).filter((r) => r.user_id === userId);
       const localMap = new Map(localRows.map((r) => [r.id, r]));
       for (const remote of remoteRows) {
         const local = localMap.get(remote.id);
@@ -406,8 +403,7 @@ export async function pullRemoteState(userId) {
     await Promise.all([
       mergeStore('entries', entriesRes.data),
       mergeStore('todos', todosRes.data),
-      mergeStore('contacts', contactsRes.data),
-      mergeStore('connections', connRes.data)
+      mergeStore('contacts', contactsRes.data)
     ]);
 
     await kvSet('last_synced_at', new Date().toISOString());
@@ -417,170 +413,46 @@ export async function pullRemoteState(userId) {
   }
 }
 
-/**
- * Fetches community directory via privacy-enforcing Postgres RPC and caches offline.
- */
-export async function fetchCommunityDirectory(localOwnProfile) {
-  const cached = await kvGet('community_cache', { students: [], updatedAt: null });
-
-  if (!supabase || !navigator.onLine) {
-    // Include current local profile in directory so offline preview feels populated
-    const merged = mergeOwnProfileIntoList(cached.students || [], localOwnProfile);
-    return { students: merged, updatedAt: cached.updatedAt, fromCache: true };
-  }
-
-  try {
-    const { data, error } = await supabase.rpc('get_student_directory');
-    if (error) throw error;
-    const updatedAt = new Date().toISOString();
-    const list = Array.isArray(data) ? data : [];
-    await kvSet('community_cache', { students: list, updatedAt });
-    return { students: list, updatedAt, fromCache: false };
-  } catch {
-    const merged = mergeOwnProfileIntoList(cached.students || [], localOwnProfile);
-    return { students: merged, updatedAt: cached.updatedAt, fromCache: true };
-  }
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to decode proof image.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 /**
- * Fetches shared classmate journal entries (is_shared = true) and caches offline.
+ * Downloads private proof pictures from Supabase Storage (`journal-proofs`)
+ * for synced entries missing local `photo_data_url`, enabling offline gallery & PDF export.
  */
-export async function fetchSharedJournals() {
-  const cached = await kvGet('shared_journals_cache', { entries: [], updatedAt: null });
-  if (!supabase || !navigator.onLine) {
-    return { entries: cached.entries || [], updatedAt: cached.updatedAt, fromCache: true };
-  }
-  try {
-    const { data, error } = await supabase
-      .from('journal_entries')
-      .select('id, user_id, entry_date, time_in, time_out, break_minutes, hours_worked, attendance_type, learnings, tasks, mood, supervisor_remarks, is_shared, created_at, updated_at')
-      .eq('is_shared', true)
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false })
-      .limit(30);
-    if (error) throw error;
-    const list = Array.isArray(data) ? data : [];
-    const updatedAt = new Date().toISOString();
-    await kvSet('shared_journals_cache', { entries: list, updatedAt });
-    return { entries: list, updatedAt, fromCache: false };
-  } catch {
-    return { entries: cached.entries || [], updatedAt: cached.updatedAt, fromCache: true };
-  }
-}
+export async function hydrateMissingEntryPhotos(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return entries || [];
+  if (!supabase || !navigator.onLine) return entries;
 
-function mergeOwnProfileIntoList(list, ownProfile) {
-  if (!ownProfile) return list;
-  const idx = list.findIndex((s) => s.id === ownProfile.id || s.username === ownProfile.username);
-  const copy = [...list];
-  if (idx >= 0) {
-    copy[idx] = { ...copy[idx], ...ownProfile };
-  } else {
-    copy.unshift(ownProfile);
-  }
-  return copy;
-}
-
-/**
- * Starts Realtime Presence + 60-second heartbeat for online/last_seen status.
- */
-export function startPresenceHeartbeat(userId, getHideOnlineFn, onDirectoryPulse) {
-  stopPresenceHeartbeat();
-  if (!supabase || !userId) return;
-
-  const pushHeartbeat = async (online) => {
-    if (!supabase || !navigator.onLine) return;
-    const hide = Boolean(getHideOnlineFn());
+  const next = [...entries];
+  let changed = false;
+  for (let i = 0; i < next.length; i++) {
+    const entry = next[i];
+    if (!entry || entry.deleted_at || entry.photo_data_url || !entry.photo_path) continue;
     try {
-      await supabase
-        .from('profiles')
-        .update({
-          is_online: hide ? false : online,
-          last_seen_at: new Date().toISOString()
-        })
-        .eq('id', userId);
-    } catch {
-      // Ignore heartbeat transient errors
-    }
-  };
-
-  pushHeartbeat(true);
-  heartbeatTimer = setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      pushHeartbeat(true);
-    }
-  }, 60000);
-
-  try {
-    realtimeChannel = supabase
-      .channel('ojt-community-presence', {
-        config: { presence: { key: userId } }
-      })
-      .on('presence', { event: 'sync' }, () => {
-        if (onDirectoryPulse) onDirectoryPulse();
-      })
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'profiles' },
-        () => {
-          if (onDirectoryPulse) onDirectoryPulse();
+      const { data, error } = await supabase.storage
+        .from('journal-proofs')
+        .download(entry.photo_path);
+      if (!error && data) {
+        const dataUrl = await blobToDataUrl(data);
+        if (dataUrl) {
+          const updated = { ...entry, photo_data_url: dataUrl, photo_synced: true };
+          next[i] = updated;
+          await dbPut('entries', updated);
+          changed = true;
         }
-      )
-      .subscribe(async (status) => {
-        if (status === 'SUBSCRIBED' && !getHideOnlineFn()) {
-          await realtimeChannel.track({ user_id: userId, online_at: new Date().toISOString() });
-        }
-      });
-  } catch {
-    // Graceful fallback to heartbeat polling
-  }
-
-  const handleClose = () => {
-    pushHeartbeat(false);
-  };
-  window.addEventListener('pagehide', handleClose);
-  window._ojtPresenceClose = handleClose;
-}
-
-export function stopPresenceHeartbeat() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
-  if (realtimeChannel && supabase) {
-    try {
-      supabase.removeChannel(realtimeChannel);
+      }
     } catch {
-      // ignore
+      // Keep working offline; will retry next sync
     }
-    realtimeChannel = null;
   }
-  if (window._ojtPresenceClose) {
-    window.removeEventListener('pagehide', window._ojtPresenceClose);
-    delete window._ojtPresenceClose;
-  }
-}
-
-/**
- * Formats "Online", "Last seen X min/hours/days ago", or "Offline".
- */
-export function formatPresenceStatus(student) {
-  if (student?.privacy_settings?.hide_online) {
-    return { label: 'Offline', online: false };
-  }
-  if (!student?.last_seen_at) {
-    return { label: 'Offline', online: false };
-  }
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(student.last_seen_at).getTime()) / 1000));
-  if (student.is_online && diffSec < 150) {
-    return { label: 'Online', online: true };
-  }
-  if (diffSec < 60) return { label: 'Last seen just now', online: false };
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return { label: `Last seen ${mins}m ago`, online: false };
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return { label: `Last seen ${hrs}h ago`, online: false };
-  const days = Math.floor(hrs / 24);
-  return { label: `Last seen ${days}d ago`, online: false };
+  return changed ? next : entries;
 }
 
 /**

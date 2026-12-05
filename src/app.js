@@ -10,11 +10,12 @@
  *  5. Dashboard (Quota Calculator, What-If, SVG Charts, Clock In/Out)
  *  6. Daily Entry Form, Photo Proof, Search & Entry List
  *  7. Calendar View & Day Inspector Sheet
- *  8. Community Directory, Presence & Opt-In Leaderboard
- *  9. Extras (Weekly Summary, Skills, To-Do, Contacts, Final Report, Export)
- * 10. Profile, Privacy, Cloud Sync & PWA Install Prompt
- * 11. Bootstrap & Service Worker Registration
+ *  8. Extras (Weekly Summary, Skills, To-Do, Contacts, Final Report, Export)
+ *  9. Profile, Security, Cloud Sync & PWA Install Prompt
+ * 10. Bootstrap & Service Worker Registration
  */
+
+import { jsPDF } from 'jspdf';
 
 import { getSupabaseConfig, saveSupabaseConfig } from './config.js';
 import {
@@ -45,21 +46,28 @@ import {
   clearSyncQueue,
   enqueueSync,
   exportLocalBackup,
-  fetchCommunityDirectory,
-  fetchSharedJournals,
   flushSyncQueue,
-  formatPresenceStatus,
   getSupabase,
   getSyncState,
+  hydrateMissingEntryPhotos,
   importLocalBackup,
   initSupabaseClient,
   isCloudConfigured,
   onSyncStatusChange,
   pullRemoteState,
-  refreshQueueMetrics,
-  startPresenceHeartbeat,
-  stopPresenceHeartbeat
+  refreshQueueMetrics
 } from './sync.js';
+import {
+  buildBreakLunchIcs,
+  defaultAlarmsForUser,
+  playAlarmChime,
+  showOsAlarmNotification,
+  startAlarmScheduler,
+  stopAlarmChime,
+  stopAlarmScheduler,
+  syncAlarmsWithServiceWorker,
+  unlockAlarmAudio
+} from './alarms.js';
 
 /* ============================================================================
  * 1. STATE & CONSTANTS
@@ -77,27 +85,16 @@ const WEEKDAY_LABELS = [
   { val: 0, short: 'Sun' }
 ];
 
-const DEFAULT_PRIVACY = {
-  show_hours: true,
-  show_days: true,
-  show_attendance: true,
-  show_skills: true,
-  show_company: true,
-  hide_online: false,
-  opt_in_leaderboard: true
-};
-
 const state = {
   user: null, // { id, email, mode: 'supabase' | 'local' }
   profile: null,
   settings: null,
+  alarms: null,
+  activeAlarmAlert: null,
   entries: [],
   todos: [],
   contacts: [],
-  connections: [],
-  community: { students: [], updatedAt: null, fromCache: false },
-  sharedJournals: { entries: [], updatedAt: null, fromCache: false },
-  activeTab: 'dashboard', // 'dashboard' | 'log' | 'calendar' | 'students' | 'settings'
+  activeTab: 'dashboard', // 'dashboard' | 'log' | 'calendar' | 'settings'
   settingsSubTab: 'profile', // 'profile' | 'schedule' | 'reports' | 'extras' | 'cloud'
   theme: 'light',
   pinLocked: false,
@@ -110,11 +107,11 @@ const state = {
   viewingEntry: null, // { entry, authorName, authorUsername, isOwn }
   draftForm: null,
   draftPhotoDataUrl: '',
+  draftPhotoRemoved: false,
+  photoDocOnlyWithImages: false,
   logFilters: { q: '', attendance: 'ALL' },
   calendarMonth: todayISO().slice(0, 7), // YYYY-MM
   selectedCalendarDate: null,
-  communityFilters: { q: '', company: 'ALL', school: 'ALL', classmatesOnly: false, followingOnly: false, showLeaderboard: false },
-  selectedStudent: null,
   selectedWeekStart: '',
   deferredInstallPrompt: null,
   isStandalone: false,
@@ -266,7 +263,7 @@ function defaultProfileForUser(userId, username, displayName) {
     company: '',
     supervisor_name: '',
     bio: '',
-    privacy_settings: { ...DEFAULT_PRIVACY },
+    privacy_settings: {},
     required_hours: 486,
     start_date: todayISO(),
     hours_rendered: 0,
@@ -276,7 +273,7 @@ function defaultProfileForUser(userId, username, displayName) {
     longest_streak: 0,
     top_skills: [],
     badges: [],
-    is_online: true,
+    is_online: false,
     last_seen_at: new Date().toISOString(),
     updated_at: new Date().toISOString()
   };
@@ -286,64 +283,52 @@ function defaultProfileForUser(userId, username, displayName) {
  * Loads active user's local records from IndexedDB and recalculates profile summary.
  */
 async function loadUserWorkspace(userId) {
-  const [profile, settings, allEntries, allTodos, allContacts, allConnections, timer] = await Promise.all([
+  const [profile, settings, alarms, allEntries, allTodos, allContacts, timer] = await Promise.all([
     kvGet(`profile:${userId}`, null),
     kvGet(`settings:${userId}`, null),
+    kvGet(`alarms:${userId}`, null),
     dbGetAll('entries'),
     dbGetAll('todos'),
     dbGetAll('contacts'),
-    dbGetAll('connections'),
     kvGet(`timer:${userId}`, null)
   ]);
 
   state.profile = profile || defaultProfileForUser(userId, 'student', 'Student');
   state.settings = settings || defaultSettingsForUser(userId);
+  state.alarms = { ...defaultAlarmsForUser(userId), ...(alarms || {}) };
   state.entries = allEntries.filter((e) => e.user_id === userId && !e.deleted_at);
   state.todos = allTodos.filter((t) => t.user_id === userId && !t.deleted_at);
   state.contacts = allContacts.filter((c) => c.user_id === userId && !c.deleted_at);
-  state.connections = allConnections.filter((c) => c.follower_id === userId && !c.deleted_at);
   state.timer = timer;
   state.pinLocked = Boolean(state.settings?.pin_hash);
 
-  // If online with Supabase, pull latest and flush queue
+  // If online with Supabase, pull latest, flush queue, and hydrate private photos
   if (getSupabase() && navigator.onLine && state.user?.mode === 'supabase') {
     await flushSyncQueue(true);
     await pullRemoteState(userId);
-    // Re-read after merge
-    const [p2, s2, e2, t2, c2, cn2] = await Promise.all([
+    const [p2, s2, e2, t2, c2] = await Promise.all([
       kvGet(`profile:${userId}`, state.profile),
       kvGet(`settings:${userId}`, state.settings),
       dbGetAll('entries'),
       dbGetAll('todos'),
-      dbGetAll('contacts'),
-      dbGetAll('connections')
+      dbGetAll('contacts')
     ]);
     state.profile = p2;
     state.settings = s2;
     state.entries = e2.filter((e) => e.user_id === userId && !e.deleted_at);
     state.todos = t2.filter((t) => t.user_id === userId && !t.deleted_at);
     state.contacts = c2.filter((c) => c.user_id === userId && !c.deleted_at);
-    state.connections = cn2.filter((c) => c.follower_id === userId && !c.deleted_at);
-
-    startPresenceHeartbeat(
-      userId,
-      () => state.profile?.privacy_settings?.hide_online,
-      () => {
-        if (state.activeTab === 'students') loadCommunity();
-      }
-    );
+    state.entries = await hydrateMissingEntryPhotos(state.entries);
   }
 
   await syncProfileSummaryMetrics(false);
-  await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
   await refreshQueueMetrics();
   startLiveClockIntervalIfNeeded();
   startReminderWatcher();
 }
 
 /**
- * Syncs summary metrics (hours, days, streak, top skills, badges) to profile
- * so peers in the Community directory see accurate stats while journal entries stay private.
+ * Updates personal summary metrics (hours, days, streak, top skills, badges) in profile.
  */
 async function syncProfileSummaryMetrics(queueCloud = true) {
   if (!state.profile || !state.settings) return;
@@ -549,7 +534,7 @@ async function tryLocalLogin(identifier, password) {
 }
 
 async function handleSignOut() {
-  stopPresenceHeartbeat();
+  stopAlarmScheduler();
   const sb = getSupabase();
   if (sb && navigator.onLine && state.user?.mode === 'supabase') {
     try {
@@ -562,6 +547,8 @@ async function handleSignOut() {
   state.user = null;
   state.profile = null;
   state.settings = null;
+  state.alarms = null;
+  state.activeAlarmAlert = null;
   state.entries = [];
   state.pinLocked = false;
   clearInterval(state.timerInterval);
@@ -778,7 +765,7 @@ function renderAuthScreen() {
           <div class="auth-logo" aria-hidden="true">📘</div>
           <div>
             <h1>OJT Digital Journal</h1>
-            <p class="muted-text">Offline-first training log, quota tracker &amp; student directory</p>
+            <p class="muted-text">Private offline-first training log, quota tracker &amp; OJT reports</p>
           </div>
         </div>
 
@@ -1010,23 +997,14 @@ function renderDashboard() {
   const myRecentEntries = state.entries
     .slice()
     .sort((a, b) => (a.created_at || a.entry_date) < (b.created_at || b.entry_date) ? 1 : -1)
-    .slice(0, 6);
+    .slice(0, 8);
 
-  const studentById = new Map((state.community.students || []).map((s) => [s.id, s]));
-  const sharedMap = new Map();
-  for (const se of state.sharedJournals.entries || []) {
-    sharedMap.set(se.id, se);
-  }
-  for (const own of state.entries) {
-    if (own.is_shared && !own.deleted_at) {
-      sharedMap.set(own.id, own);
-    } else if (!own.is_shared) {
-      sharedMap.delete(own.id);
-    }
-  }
-  const sharedFeed = Array.from(sharedMap.values())
-    .sort((a, b) => (a.created_at || a.entry_date) < (b.created_at || b.entry_date) ? 1 : -1)
-    .slice(0, 12);
+  const chronoEntries = state.entries
+    .slice()
+    .sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1));
+  const photoDocEntries = state.photoDocOnlyWithImages
+    ? chronoEntries.filter((e) => Boolean(safeImageSrc(e.photo_data_url)))
+    : chronoEntries;
 
   return `
     <div class="page-stack">
@@ -1042,9 +1020,29 @@ function renderDashboard() {
               ${
                 timerRunning
                   ? `Clocked in at ${escapeHtml(state.timer.timeIn)} on ${escapeHtml(state.timer.date)}`
-                  : `Scheduled shift: ${escapeHtml(state.settings.time_in)} – ${escapeHtml(state.settings.time_out)} (${stats.dailyHours}h/day)`
+                  : `Scheduled shift: ${escapeHtml(formatTimeDisplay(state.settings.time_in))} – ${escapeHtml(formatTimeDisplay(state.settings.time_out))} (${stats.dailyHours}h/day)`
               }
             </p>
+            <div class="meta-line tabular">
+              <span>Alarms:</span>
+              ${
+                state.alarms?.break_enabled
+                  ? `<span>Break ${escapeHtml(formatTimeDisplay(state.alarms.break_time))}</span>`
+                  : `<span class="muted-text">Break off</span>`
+              }
+              <span aria-hidden="true">·</span>
+              ${
+                state.alarms?.lunch_enabled
+                  ? `<span>Lunch ${escapeHtml(formatTimeDisplay(state.alarms.lunch_time))}</span>`
+                  : `<span class="muted-text">Lunch off</span>`
+              }
+              ${
+                state.alarms?.afternoon_enabled
+                  ? `<span aria-hidden="true">·</span><span>Afternoon ${escapeHtml(formatTimeDisplay(state.alarms.afternoon_time))}</span>`
+                  : ''
+              }
+              <button type="button" class="link-btn" data-open-alarms="1">Set Break &amp; Lunch Alarms</button>
+            </div>
           </div>
           <div class="clock-actions">
             ${
@@ -1141,110 +1139,101 @@ function renderDashboard() {
         </div>
       </section>
 
-      <!-- My Recent Journals & Shared Classmate Journals -->
-      <section class="dashboard-grid">
-        <div class="card">
-          <div class="row-between">
-            <div>
-              <p class="kicker">Personal logbook</p>
-              <h3>My Journal Entries (${state.entries.length})</h3>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" data-jump-log-today="1">+ Write Journal</button>
+      <!-- My Recent Journals (Private) -->
+      <section class="card">
+        <div class="row-between">
+          <div>
+            <p class="kicker">Personal logbook</p>
+            <h3>My Journal Entries (${state.entries.length})</h3>
           </div>
-          ${
-            myRecentEntries.length === 0
-              ? `<div class="empty-state">
-                   <strong>No journal entries yet</strong>
-                   <p class="muted-text text-sm">Write your first OJT experience to track your hours and reflections.</p>
-                 </div>`
-              : `<div class="journal-feed-list">
-                   ${myRecentEntries
-                     .map((e) => {
-                       const body = getEntryJournalText(e);
-                       return `
-                         <article class="journal-feed-card">
-                           <div class="row-between">
-                             <div>
-                               <strong>${formatDatePretty(e.entry_date)}</strong>
-                               <div class="meta-line tabular">
-                                 <span>${escapeHtml(e.attendance_type)}</span>
-                                 <span aria-hidden="true">·</span>
-                                 <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
-                                 ${e.is_shared ? `<span aria-hidden="true">·</span><span class="badge-inline">Shared</span>` : ''}
-                               </div>
-                               <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
+          <button type="button" class="btn btn-primary btn-sm" data-jump-log-today="1">+ Write Journal</button>
+        </div>
+        ${
+          myRecentEntries.length === 0
+            ? `<div class="empty-state">
+                 <strong>No journal entries yet</strong>
+                 <p class="muted-text text-sm">Write your first OJT experience to track your hours and reflections.</p>
+               </div>`
+            : `<div class="journal-feed-list">
+                 ${myRecentEntries
+                   .map((e) => {
+                     const body = getEntryJournalText(e);
+                     return `
+                       <article class="journal-feed-card">
+                         <div class="row-between">
+                           <div>
+                             <strong>${formatDatePretty(e.entry_date)}</strong>
+                             <div class="meta-line tabular">
+                               <span>${escapeHtml(e.attendance_type)}</span>
+                               <span aria-hidden="true">·</span>
+                               <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
                              </div>
-                             <div class="row-actions">
-                               <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
-                               <button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
-                               <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>
-                             </div>
+                             <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
                            </div>
-                           <p class="journal-excerpt">${body ? escapeHtml(body) : '<span class="muted-text">No written notes for this day.</span>'}</p>
-                         </article>
-                       `;
-                     })
-                     .join('')}
-                 </div>`
-          }
+                           <div class="row-actions">
+                             <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
+                             <button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
+                             <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>
+                           </div>
+                         </div>
+                         <p class="journal-excerpt">${body ? escapeHtml(body) : '<span class="muted-text">No written notes for this day.</span>'}</p>
+                       </article>
+                     `;
+                   })
+                   .join('')}
+               </div>`
+        }
+      </section>
+
+      <!-- Printable OJT Dates & Pictures Dashboard -->
+      <section class="card" id="ojt-photo-print-section">
+        <div class="row-between no-print">
+          <div>
+            <p class="kicker">Photo documentation</p>
+            <h3>OJT Dates &amp; Pictures (${photoDocEntries.length})</h3>
+            <p class="muted-text text-sm">Ready-to-print sheet showing only OJT dates and attached pictures.</p>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="download-photos-pdf-btn">Download PDF File</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="print-photos-pdf-btn">Print / Save PDF</button>
+          </div>
         </div>
 
-        <div class="card">
-          <div class="row-between">
-            <div>
-              <p class="kicker">Classmate reflections</p>
-              <h3>Shared Journals (${sharedFeed.length})</h3>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="refresh-shared-journals-btn">Refresh</button>
-          </div>
-          ${
-            sharedFeed.length === 0
-              ? `<div class="empty-state">
-                   <strong>No shared journals yet</strong>
-                   <p class="muted-text text-sm">Turn on "Share on classmates' dashboards" when saving an entry to reflect it on other students' dashboards.</p>
-                 </div>`
-              : `<div class="journal-feed-list">
-                   ${sharedFeed
-                     .map((e) => {
-                       const isOwn = e.user_id === state.user?.id;
-                       const author = isOwn ? state.profile : studentById.get(e.user_id);
-                       const authorName = author?.display_name || author?.username || 'OJT Student';
-                       const authorUser = author?.username ? `@${author.username}` : '';
-                       const body = getEntryJournalText(e);
-                       return `
-                         <article class="journal-feed-card">
-                           <div class="row-between">
-                             <div class="row-gap">
-                               ${buildAvatarHtml(author || { avatar_type: 'emoji', avatar_value: '🎓', display_name: authorName }, 'avatar-md')}
-                               <div>
-                                 <strong>${escapeHtml(authorName)}</strong>
-                                 ${authorUser ? `<span class="muted-text text-xs">${escapeHtml(authorUser)}</span>` : ''}
-                                 <div class="meta-line tabular">
-                                   <span>${formatDatePretty(e.entry_date)}</span>
-                                   <span aria-hidden="true">·</span>
-                                   <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
-                                 </div>
-                                 <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
-                               </div>
-                             </div>
-                             <div class="row-actions">
-                               <button type="button" class="btn btn-ghost btn-sm" data-view-shared-entry="${escapeHtml(e.id)}">View</button>
-                               ${
-                                 isOwn
-                                   ? `<button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
-                                      <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>`
-                                   : ''
-                               }
-                             </div>
-                           </div>
-                           <p class="journal-excerpt">${body ? escapeHtml(body) : '<span class="muted-text">No written notes.</span>'}</p>
-                         </article>
-                       `;
-                     })
-                     .join('')}
-                 </div>`
-          }
+        <label class="check-row no-print">
+          <input type="checkbox" id="toggle-photos-only" ${state.photoDocOnlyWithImages ? 'checked' : ''} />
+          <span>Show dates with pictures only</span>
+        </label>
+
+        <div class="print-only-header">
+          <h1>OJT Dates &amp; Pictures Documentation</h1>
         </div>
+
+        ${
+          photoDocEntries.length === 0
+            ? `<div class="empty-state no-print">
+                 <strong>${state.photoDocOnlyWithImages ? 'No OJT dates have attached pictures yet' : 'No OJT dates logged yet'}</strong>
+                 <p class="muted-text text-sm">Attach a picture when logging your OJT day to include it in your printable PDF sheet.</p>
+               </div>`
+            : `<div class="photo-doc-grid">
+                 ${photoDocEntries
+                   .map((e) => {
+                     const imgSrc = safeImageSrc(e.photo_data_url);
+                     return `
+                       <article class="photo-doc-card">
+                         <div class="photo-doc-date tabular">${formatDatePretty(e.entry_date)}</div>
+                         <div class="photo-doc-img-wrap">
+                           ${
+                             imgSrc
+                               ? `<img src="${imgSrc}" alt="${escapeHtml(formatDatePretty(e.entry_date))}" class="photo-doc-img" referrerpolicy="no-referrer" />`
+                               : `<div class="photo-doc-empty">No picture attached</div>`
+                           }
+                         </div>
+                       </article>
+                     `;
+                   })
+                   .join('')}
+               </div>`
+        }
       </section>
 
       <!-- Charts -->
@@ -1317,13 +1306,13 @@ function captureEntryFormDraft() {
     learnings: String(fd.get('learnings') || ''),
     mood: String(fd.get('mood') || '😊'),
     energy: Number(fd.get('energy') || 3),
-    supervisor_remarks: String(fd.get('supervisor_remarks') || ''),
-    is_shared: fd.get('is_shared') === 'on'
+    supervisor_remarks: String(fd.get('supervisor_remarks') || '')
   };
 }
 
 function startNewOrEditEntry(entry = null, presetDate = null) {
   state.draftForm = null;
+  state.draftPhotoRemoved = false;
   if (entry) {
     state.editingEntryId = entry.id;
     state.draftPhotoDataUrl = entry.photo_data_url || '';
@@ -1351,7 +1340,6 @@ function renderLogTab() {
   const formMood = df ? df.mood : (editing?.mood || '😊');
   const formEnergy = df ? df.energy : (editing?.energy || 3);
   const formRemarks = df ? df.supervisor_remarks : (editing?.supervisor_remarks || '');
-  const formShared = df ? df.is_shared : Boolean(editing?.is_shared);
   const preview = computeHoursBreakdown(formTimeIn, formTimeOut, formBreak, scheduledDaily, formAttendance);
 
   // Filter past entries
@@ -1465,7 +1453,7 @@ function renderLogTab() {
           </div>
 
           <div class="field">
-            <label for="entry-photo">Optional Photo / Proof (auto-compressed)</label>
+            <label for="entry-photo">Attach Picture (private — included in your OJT PDF)</label>
             <input id="entry-photo" type="file" accept="image/*" />
             ${
               state.draftPhotoDataUrl
@@ -1473,16 +1461,11 @@ function renderLogTab() {
                      <img src="${safeImageSrc(state.draftPhotoDataUrl)}" alt="Daily entry proof" class="proof-thumb" referrerpolicy="no-referrer" />
                      <button type="button" class="btn btn-ghost btn-sm" id="remove-draft-photo">Remove Photo</button>
                    </div>`
-                : editing?.photo_path
-                ? `<p class="muted-text text-xs">Cloud proof attached (${escapeHtml(editing.photo_path)})</p>`
+                : !state.draftPhotoRemoved && editing?.photo_path
+                ? `<p class="muted-text text-xs">Private photo synced in cloud (${escapeHtml(editing.photo_path)})</p>`
                 : ''
             }
           </div>
-
-          <label class="check-row">
-            <input type="checkbox" name="is_shared" ${formShared ? 'checked' : ''} />
-            <span>Share this journal on classmates' dashboards (private by default)</span>
-          </label>
 
           <button type="submit" class="btn btn-primary btn-full">${editing ? 'Save Journal Changes' : 'Save Journal Entry'}</button>
         </form>
@@ -1532,7 +1515,6 @@ function renderLogTab() {
                           ${e.undertime_hours > 0 ? `<span aria-hidden="true">·</span><span>-${e.undertime_hours}h UT</span>` : ''}
                           <span aria-hidden="true">·</span>
                           <span>${escapeHtml(e.mood || '😊')}</span>
-                          ${e.is_shared ? `<span aria-hidden="true">·</span><span class="badge-inline">Shared</span>` : ''}
                         </div>
                         <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
                       </div>
@@ -1636,156 +1618,7 @@ function renderCalendarTab() {
 }
 
 /* ============================================================================
- * 8. COMMUNITY DIRECTORY, PRESENCE & OPT-IN LEADERBOARD
- * ============================================================================ */
-
-async function loadCommunity(shouldRender = true) {
-  state.community = await fetchCommunityDirectory(state.profile);
-  if (shouldRender && (state.activeTab === 'students' || state.activeTab === 'dashboard')) render();
-}
-
-async function loadSharedJournals(shouldRender = true) {
-  state.sharedJournals = await fetchSharedJournals();
-  if (shouldRender && state.activeTab === 'dashboard') render();
-}
-
-function renderStudentsTab() {
-  const list = state.community.students || [];
-  const f = state.communityFilters;
-  const q = f.q.trim().toLowerCase();
-  const myCompany = (state.profile?.company || '').trim().toLowerCase();
-  const followingIds = new Set(state.connections.map((c) => c.following_id));
-
-  const companies = Array.from(new Set(list.map((s) => s.company).filter(Boolean))).sort();
-  const schools = Array.from(new Set(list.map((s) => s.school_course).filter(Boolean))).sort();
-
-  const filtered = list.filter((s) => {
-    if (f.company !== 'ALL' && s.company !== f.company) return false;
-    if (f.school !== 'ALL' && s.school_course !== f.school) return false;
-    if (f.classmatesOnly && (!myCompany || (s.company || '').toLowerCase() !== myCompany)) return false;
-    if (f.followingOnly && !followingIds.has(s.id)) return false;
-    if (!q) return true;
-    return [s.display_name, s.username, s.school_course, s.company].join(' ').toLowerCase().includes(q);
-  });
-
-  const leaderboardPool = list.filter((s) => s.opt_in_leaderboard !== false && s.hours_rendered !== null);
-  const topHours = leaderboardPool.slice().sort((a, b) => (b.hours_rendered || 0) - (a.hours_rendered || 0)).slice(0, 5);
-  const topStreaks = leaderboardPool.slice().sort((a, b) => (b.longest_streak || 0) - (a.longest_streak || 0)).slice(0, 5);
-
-  return `
-    <div class="page-stack">
-      <section class="card">
-        <div class="row-between">
-          <div>
-            <p class="kicker">Community</p>
-            <h2>OJT Students (${filtered.length})</h2>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="refresh-students-btn">Refresh</button>
-          </div>
-        </div>
-
-        <p class="muted-text text-xs">
-          ${
-            state.community.updatedAt
-              ? `Last updated ${new Date(state.community.updatedAt).toLocaleString()}${state.community.fromCache ? ' (cached offline)' : ''}`
-              : 'Showing local directory cache'
-          }
-        </p>
-
-        <div class="filter-bar">
-          <input id="student-search" type="search" value="${escapeHtml(f.q)}" placeholder="Search name, @username, school, company..." aria-label="Search students" />
-          <select id="student-filter-company" aria-label="Filter by company">
-            <option value="ALL">All Companies</option>
-            ${companies.map((c) => `<option value="${escapeHtml(c)}" ${f.company === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
-          </select>
-          <select id="student-filter-school" aria-label="Filter by school">
-            <option value="ALL">All Schools / Courses</option>
-            ${schools.map((sc) => `<option value="${escapeHtml(sc)}" ${f.school === sc ? 'selected' : ''}>${escapeHtml(sc)}</option>`).join('')}
-          </select>
-        </div>
-
-        <div class="toggle-chip-row">
-          <button type="button" class="seg-chip ${f.classmatesOnly ? 'active' : ''}" id="toggle-classmates-btn">At my company</button>
-          <button type="button" class="seg-chip ${f.followingOnly ? 'active' : ''}" id="toggle-following-btn">Following (${followingIds.size})</button>
-          <button type="button" class="seg-chip ${f.showLeaderboard ? 'active' : ''}" id="toggle-leaderboard-btn">Leaderboard</button>
-        </div>
-
-        ${
-          f.showLeaderboard
-            ? `
-            <div class="leaderboard-grid">
-              <div class="subcard">
-                <h4>Most Hours Rendered</h4>
-                <ol class="leader-list">
-                  ${
-                    topHours.length === 0
-                      ? `<li class="muted-text text-sm">No opted-in students yet.</li>`
-                      : topHours.map((s) => `<li><span>${escapeHtml(s.display_name)}</span><strong class="tabular">${s.hours_rendered}h</strong></li>`).join('')
-                  }
-                </ol>
-              </div>
-              <div class="subcard">
-                <h4>Longest Streak</h4>
-                <ol class="leader-list">
-                  ${
-                    topStreaks.length === 0
-                      ? `<li class="muted-text text-sm">No opted-in students yet.</li>`
-                      : topStreaks.map((s) => `<li><span>${escapeHtml(s.display_name)}</span><strong class="tabular">${s.longest_streak || 0}d</strong></li>`).join('')
-                  }
-                </ol>
-              </div>
-            </div>
-          `
-            : ''
-        }
-
-        <div class="student-grid">
-          ${
-            filtered.length === 0
-              ? `<div class="empty-state">
-                   <strong>No students to display yet</strong>
-                   <p class="muted-text text-sm">${
-                     isCloudConfigured()
-                       ? 'Try clearing your search or invite classmates to sign up.'
-                       : 'Connect Supabase in Settings → Cloud Sync to discover classmates and share live progress.'
-                   }</p>
-                 </div>`
-              : filtered
-                  .map((s) => {
-                    const pres = formatPresenceStatus(s);
-                    return `
-                      <button type="button" class="student-card" data-open-student="${escapeHtml(s.id)}">
-                        <div class="student-card-head">
-                          ${buildAvatarHtml(s, 'avatar-md')}
-                          <div class="student-card-meta">
-                            <strong>${escapeHtml(s.display_name || s.username)}</strong>
-                            <div class="meta-line">
-                              <span>@${escapeHtml(s.username)}</span>
-                              ${s.company ? `<span aria-hidden="true">·</span><span>${escapeHtml(s.company)}</span>` : ''}
-                            </div>
-                          </div>
-                        </div>
-                        <div class="row-between">
-                          <span class="muted-text text-xs truncate">${escapeHtml(s.school_course || 'OJT Student')}</span>
-                          <span class="presence-label ${pres.online ? 'online' : ''}">
-                            ${pres.online ? '<i class="live-dot" aria-hidden="true"></i>' : ''}
-                            <span>${escapeHtml(pres.label)}</span>
-                          </span>
-                        </div>
-                      </button>
-                    `;
-                  })
-                  .join('')
-          }
-        </div>
-      </section>
-    </div>
-  `;
-}
-
-/* ============================================================================
- * 9. EXTRAS (WEEKLY SUMMARY, SKILLS, TO-DO, CONTACTS, FINAL REPORT, EXPORT)
+ * 8. EXTRAS (WEEKLY SUMMARY, SKILLS, TO-DO, CONTACTS, FINAL REPORT, EXPORT)
  * ============================================================================ */
 
 function generateWeeklySummaryData() {
@@ -1995,13 +1828,12 @@ function renderExtrasSection() {
 }
 
 /* ============================================================================
- * 10. PROFILE, PRIVACY, CLOUD SYNC & PWA INSTALL PROMPT
+ * 9. PROFILE, SECURITY, CLOUD SYNC & PWA INSTALL PROMPT
  * ============================================================================ */
 
 function renderSettingsTab() {
   const p = state.profile;
   const s = state.settings;
-  const priv = { ...DEFAULT_PRIVACY, ...(p.privacy_settings || {}) };
   const cfg = getSupabaseConfig();
   const sync = getSyncState();
   const sub = state.settingsSubTab;
@@ -2010,7 +1842,7 @@ function renderSettingsTab() {
   return `
     <div class="page-stack">
       <div class="segmented subtabs" role="tablist">
-        <button type="button" class="seg-btn ${sub === 'profile' ? 'active' : ''}" data-settings-sub="profile">Profile &amp; Privacy</button>
+        <button type="button" class="seg-btn ${sub === 'profile' ? 'active' : ''}" data-settings-sub="profile">Profile &amp; Security</button>
         <button type="button" class="seg-btn ${sub === 'schedule' ? 'active' : ''}" data-settings-sub="schedule">Schedule</button>
         <button type="button" class="seg-btn ${sub === 'reports' ? 'active' : ''}" data-settings-sub="reports">Reports &amp; Export</button>
         <button type="button" class="seg-btn ${sub === 'extras' ? 'active' : ''}" data-settings-sub="extras">To-Do &amp; Contacts</button>
@@ -2073,32 +1905,9 @@ function renderSettingsTab() {
           </form>
 
           <div class="stack-md">
-            <form id="privacy-form" class="card stack-sm">
-              <h3>Privacy Controls</h3>
-              <p class="muted-text text-sm">Journal entry text is always private unless you explicitly share a specific entry.</p>
-              ${[
-                ['show_hours', 'Show hours rendered & required progress'],
-                ['show_days', 'Show total days worked'],
-                ['show_attendance', 'Show attendance rate & streak'],
-                ['show_skills', 'Show top skills & badges'],
-                ['show_company', 'Show company name'],
-                ['hide_online', 'Hide online status & last seen'],
-                ['opt_in_leaderboard', 'Include me in community leaderboard']
-              ]
-                .map(
-                  ([key, label]) => `
-                <label class="check-row">
-                  <input type="checkbox" name="${key}" ${priv[key] ? 'checked' : ''} />
-                  <span>${label}</span>
-                </label>
-              `
-                )
-                .join('')}
-              <button type="submit" class="btn btn-secondary">Save Privacy Settings</button>
-            </form>
-
             <div class="card stack-sm">
-              <h3>App PIN Lock &amp; Account</h3>
+              <h3>Private Journal &amp; PIN Lock</h3>
+              <p class="muted-text text-sm">Your journals, photos, and OJT records are strictly private to your account.</p>
               <form id="pin-set-form" class="inline-add-row">
                 <input name="new_pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="${s.pin_hash ? 'New PIN to replace' : 'Set 4–8 digit PIN'}" />
                 <button type="submit" class="btn btn-secondary">Set PIN</button>
@@ -2113,87 +1922,177 @@ function renderSettingsTab() {
         </div>
       `
           : sub === 'schedule'
-          ? `
-        <form id="schedule-settings-form" class="card stack-md">
-          <h3>OJT Schedule &amp; Reminders</h3>
-          <div class="grid-3">
-            <div class="field">
-              <label for="sched-req">Required Hours</label>
-              <input id="sched-req" name="required_hours" type="number" min="1" max="5000" value="${escapeHtml(s.required_hours)}" required />
+          ? (() => {
+              const al = state.alarms || defaultAlarmsForUser(state.user?.id);
+              const notifState = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+              return `
+        <div class="stack-lg">
+          <form id="alarms-settings-form" class="card stack-md">
+            <div class="row-between">
+              <div>
+                <p class="kicker">Background Alerts</p>
+                <h3>Break Time &amp; Lunch Break Alarms</h3>
+                <p class="muted-text text-sm">Set custom alarm times for your breaks and lunch. Allow notifications so your device rings/alerts even when you switch to another website or minimize the app.</p>
+              </div>
+              <span class="status-tag ${notifState === 'granted' ? 'status-emerald' : 'status-amber'}">
+                ${notifState === 'granted' ? 'Notifications Allowed ✓' : notifState === 'denied' ? 'Blocked in Browser' : 'Notifications Off'}
+              </span>
             </div>
-            <div class="field">
-              <label for="sched-start">Start Date</label>
-              <input id="sched-start" name="start_date" type="date" value="${escapeHtml(s.start_date || '')}" />
-            </div>
-            <div class="field">
-              <label for="sched-end">Target End Date</label>
-              <input id="sched-end" name="target_end_date" type="date" value="${escapeHtml(s.target_end_date || '')}" />
-            </div>
-          </div>
-          <div class="grid-3">
-            <div class="field">
-              <label for="sched-in">Time In</label>
-              <input id="sched-in" name="time_in" type="time" value="${escapeHtml(s.time_in || '08:00')}" required />
-            </div>
-            <div class="field">
-              <label for="sched-out">Time Out</label>
-              <input id="sched-out" name="time_out" type="time" value="${escapeHtml(s.time_out || '17:00')}" required />
-            </div>
-            <div class="field">
-              <label for="sched-lunch">Lunch (min)</label>
-              <input id="sched-lunch" name="lunch_minutes" type="number" min="0" max="240" value="${escapeHtml(s.lunch_minutes ?? 60)}" required />
-            </div>
-          </div>
 
-          <div class="field">
-            <label>Working Days</label>
-            <div class="weekday-grid">
-              ${WEEKDAY_LABELS.map(
-                (d) => `
-                <label class="day-check">
-                  <input type="checkbox" name="working_days" value="${d.val}" ${(s.working_days || []).includes(d.val) ? 'checked' : ''} />
-                  <span>${d.short}</span>
+            <div class="alarm-rows">
+              <div class="alarm-row">
+                <label class="check-row">
+                  <input type="checkbox" name="break_enabled" ${al.break_enabled ? 'checked' : ''} />
+                  <span><strong>Morning / Break Time</strong></span>
                 </label>
-              `
-              ).join('')}
-            </div>
-          </div>
+                <div class="alarm-inputs">
+                  <div class="field">
+                    <label for="alarm-break-time">Alarm Time</label>
+                    <input id="alarm-break-time" name="break_time" type="time" value="${escapeHtml(al.break_time || '10:00')}" />
+                  </div>
+                  <div class="field">
+                    <label for="alarm-break-mins">Duration (min)</label>
+                    <input id="alarm-break-mins" name="break_minutes" type="number" min="1" max="120" value="${escapeHtml(al.break_minutes ?? 15)}" />
+                  </div>
+                </div>
+              </div>
 
-          <div class="field">
-            <label>Holidays / Non-Working Dates</label>
-            <div class="inline-add-row">
-              <input type="date" id="sched-holiday-date" />
-              <input type="text" id="sched-holiday-label" placeholder="Holiday label" />
-              <button type="button" class="btn btn-secondary" id="sched-add-holiday-btn">Add</button>
-            </div>
-            <div class="chip-list">
-              ${holidays
-                .map(
-                  (h, idx) => `
-                <span class="chip">${escapeHtml(h.date)}${h.label ? ` · ${escapeHtml(h.label)}` : ''} <button type="button" class="chip-x" data-remove-holiday="${idx}" aria-label="Remove holiday">×</button></span>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
+              <div class="alarm-row">
+                <label class="check-row">
+                  <input type="checkbox" name="lunch_enabled" ${al.lunch_enabled ? 'checked' : ''} />
+                  <span><strong>Lunch Break</strong></span>
+                </label>
+                <div class="alarm-inputs">
+                  <div class="field">
+                    <label for="alarm-lunch-time">Lunch Alarm Time</label>
+                    <input id="alarm-lunch-time" name="lunch_time" type="time" value="${escapeHtml(al.lunch_time || '12:00')}" />
+                  </div>
+                  <div class="field">
+                    <label>Configured Lunch</label>
+                    <div class="subcard text-sm tabular">${escapeHtml(s.lunch_minutes ?? 60)} minutes</div>
+                  </div>
+                </div>
+              </div>
 
-          <div class="grid-2">
-            <label class="check-row">
-              <input type="checkbox" name="reminder_enabled" ${s.reminder_enabled ? 'checked' : ''} />
-              <span>Daily reminder prompt to log before leaving</span>
-            </label>
+              <div class="alarm-row">
+                <label class="check-row">
+                  <input type="checkbox" name="afternoon_enabled" ${al.afternoon_enabled ? 'checked' : ''} />
+                  <span><strong>Afternoon / 2nd Break (optional)</strong></span>
+                </label>
+                <div class="alarm-inputs">
+                  <div class="field">
+                    <label for="alarm-afternoon-time">Alarm Time</label>
+                    <input id="alarm-afternoon-time" name="afternoon_time" type="time" value="${escapeHtml(al.afternoon_time || '15:00')}" />
+                  </div>
+                  <div class="field">
+                    <label for="alarm-afternoon-mins">Duration (min)</label>
+                    <input id="alarm-afternoon-mins" name="afternoon_minutes" type="number" min="1" max="120" value="${escapeHtml(al.afternoon_minutes ?? 15)}" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <label class="check-row">
+                <input type="checkbox" name="working_days_only" ${al.working_days_only !== false ? 'checked' : ''} />
+                <span>Only alarm on working days (skip weekends/holidays)</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" name="sound_enabled" ${al.sound_enabled !== false ? 'checked' : ''} />
+                <span>Play chime sound &amp; vibrate when alarm rings</span>
+              </label>
+            </div>
+
+            <div class="row-actions">
+              <button type="submit" class="btn btn-primary">Save Break &amp; Lunch Alarms</button>
+              <button type="button" class="btn btn-secondary" id="enable-browser-notif-btn">Allow Alarm Notifications</button>
+              <button type="button" class="btn btn-secondary" id="test-alarm-btn">Test Alarm</button>
+              <button type="button" class="btn btn-ghost" id="export-alarm-ics-btn">Add to Phone Calendar (.ics)</button>
+            </div>
+            <p class="field-hint">Tip: Keep this tab open in the background or install the app to ring while you use other websites. For alerts even when your browser is completely closed on iPhone/Android, tap "Add to Phone Calendar (.ics)".</p>
+          </form>
+
+          <form id="schedule-settings-form" class="card stack-md">
+            <h3>OJT Schedule &amp; Reminders</h3>
+            <div class="grid-3">
+              <div class="field">
+                <label for="sched-req">Required Hours</label>
+                <input id="sched-req" name="required_hours" type="number" min="1" max="5000" value="${escapeHtml(s.required_hours)}" required />
+              </div>
+              <div class="field">
+                <label for="sched-start">Start Date</label>
+                <input id="sched-start" name="start_date" type="date" value="${escapeHtml(s.start_date || '')}" />
+              </div>
+              <div class="field">
+                <label for="sched-end">Target End Date</label>
+                <input id="sched-end" name="target_end_date" type="date" value="${escapeHtml(s.target_end_date || '')}" />
+              </div>
+            </div>
+            <div class="grid-3">
+              <div class="field">
+                <label for="sched-in">Time In</label>
+                <input id="sched-in" name="time_in" type="time" value="${escapeHtml(s.time_in || '08:00')}" required />
+              </div>
+              <div class="field">
+                <label for="sched-out">Time Out</label>
+                <input id="sched-out" name="time_out" type="time" value="${escapeHtml(s.time_out || '17:00')}" required />
+              </div>
+              <div class="field">
+                <label for="sched-lunch">Lunch (min)</label>
+                <input id="sched-lunch" name="lunch_minutes" type="number" min="0" max="240" value="${escapeHtml(s.lunch_minutes ?? 60)}" required />
+              </div>
+            </div>
+
             <div class="field">
-              <label for="sched-reminder-time">Reminder Time</label>
-              <input id="sched-reminder-time" name="reminder_time" type="time" value="${escapeHtml(s.reminder_time || '16:45')}" />
+              <label>Working Days</label>
+              <div class="weekday-grid">
+                ${WEEKDAY_LABELS.map(
+                  (d) => `
+                  <label class="day-check">
+                    <input type="checkbox" name="working_days" value="${d.val}" ${(s.working_days || []).includes(d.val) ? 'checked' : ''} />
+                    <span>${d.short}</span>
+                  </label>
+                `
+                ).join('')}
+              </div>
             </div>
-          </div>
 
-          <div class="row-actions">
-            <button type="submit" class="btn btn-primary">Save Schedule</button>
-            <button type="button" class="btn btn-secondary" id="enable-browser-notif-btn">Allow Browser Notifications</button>
-          </div>
-        </form>
-      `
+            <div class="field">
+              <label>Holidays / Non-Working Dates</label>
+              <div class="inline-add-row">
+                <input type="date" id="sched-holiday-date" />
+                <input type="text" id="sched-holiday-label" placeholder="Holiday label" />
+                <button type="button" class="btn btn-secondary" id="sched-add-holiday-btn">Add</button>
+              </div>
+              <div class="chip-list">
+                ${holidays
+                  .map(
+                    (h, idx) => `
+                  <span class="chip">${escapeHtml(h.date)}${h.label ? ` · ${escapeHtml(h.label)}` : ''} <button type="button" class="chip-x" data-remove-holiday="${idx}" aria-label="Remove holiday">×</button></span>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <label class="check-row">
+                <input type="checkbox" name="reminder_enabled" ${s.reminder_enabled ? 'checked' : ''} />
+                <span>Daily reminder prompt to log before leaving</span>
+              </label>
+              <div class="field">
+                <label for="sched-reminder-time">Reminder Time</label>
+                <input id="sched-reminder-time" name="reminder_time" type="time" value="${escapeHtml(s.reminder_time || '16:45')}" />
+              </div>
+            </div>
+
+            <div class="row-actions">
+              <button type="submit" class="btn btn-primary">Save Schedule</button>
+            </div>
+          </form>
+        </div>
+      `;
+            })()
           : sub === 'reports'
           ? renderReportsSection()
           : sub === 'extras'
@@ -2204,7 +2103,7 @@ function renderSettingsTab() {
             <div>
               <p class="kicker">Supabase backend</p>
               <h3>Cloud Sync Configuration</h3>
-              <p class="muted-text text-sm">Paste your Supabase Project URL and public Anon Key to enable multi-device sync &amp; student directory.</p>
+              <p class="muted-text text-sm">Paste your Supabase Project URL and public Anon Key to enable private multi-device backup &amp; sync.</p>
             </div>
             <div class="field">
               <label for="cfg-sb-url">Supabase Project URL</label>
@@ -2383,82 +2282,6 @@ function renderOverlays() {
         </div>
       </div>
     `;
-  } else if (state.selectedStudent) {
-    const st = state.selectedStudent;
-    const pres = formatPresenceStatus(st);
-    const isFollowing = state.connections.some((c) => c.following_id === st.id);
-    const pct = st.hours_rendered !== null && st.required_hours ? Math.min(100, round2((st.hours_rendered / st.required_hours) * 100)) : null;
-
-    html += `
-      <div class="modal-backdrop" data-close-overlay="student">
-        <div class="bottom-sheet" role="dialog" aria-modal="true" aria-label="Student profile">
-          <div class="sheet-handle" aria-hidden="true"></div>
-          <div class="row-between">
-            <div class="row-gap">
-              ${buildAvatarHtml(st, 'avatar-lg')}
-              <div>
-                <h3>${escapeHtml(st.display_name || st.username)}</h3>
-                <div class="meta-line">
-                  <span>@${escapeHtml(st.username)}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>${escapeHtml(pres.label)}</span>
-                </div>
-              </div>
-            </div>
-            <button type="button" class="btn btn-ghost btn-sm" data-close-overlay="student">Close</button>
-          </div>
-
-          <div class="stack-sm">
-            ${st.school_course ? `<p class="text-sm"><strong>School / Course:</strong> ${escapeHtml(st.school_course)}</p>` : ''}
-            ${st.company ? `<p class="text-sm"><strong>Company:</strong> ${escapeHtml(st.company)}</p>` : `<p class="muted-text text-xs">Company hidden by student privacy settings</p>`}
-            ${st.start_date ? `<p class="text-sm"><strong>Started:</strong> ${formatDatePretty(st.start_date)}</p>` : ''}
-            ${st.bio ? `<p class="text-sm">${escapeHtml(st.bio)}</p>` : ''}
-
-            ${
-              pct !== null
-                ? `<div class="subcard stack-xs">
-                     <div class="row-between text-sm tabular">
-                       <span>Hours Progress</span>
-                       <strong>${st.hours_rendered} / ${st.required_hours} hrs (${pct}%)</strong>
-                     </div>
-                     <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-                   </div>`
-                : ''
-            }
-
-            <div class="meta-line tabular">
-              ${st.days_worked !== null ? `<span>${st.days_worked} days worked</span>` : ''}
-              ${st.attendance_rate !== null ? `<span aria-hidden="true">·</span><span>${st.attendance_rate}% attendance</span>` : ''}
-              ${st.current_streak !== null ? `<span aria-hidden="true">·</span><span>${st.current_streak}d streak</span>` : ''}
-            </div>
-
-            ${
-              (st.top_skills || []).length
-                ? `<p class="text-sm"><strong>Top Skills:</strong> ${st.top_skills.map(escapeHtml).join(', ')}</p>`
-                : ''
-            }
-            ${
-              (st.badges || []).length
-                ? `<div class="chip-list">${st.badges
-                    .map((bid) => {
-                      const b = BADGE_CATALOG.find((x) => x.id === bid);
-                      return b ? `<span class="chip">${b.icon} ${escapeHtml(b.title)}</span>` : '';
-                    })
-                    .join('')}</div>`
-                : ''
-            }
-
-            ${
-              st.id !== state.user?.id
-                ? `<button type="button" class="btn ${isFollowing ? 'btn-secondary' : 'btn-primary'} btn-full" data-toggle-follow="${escapeHtml(st.id)}">
-                     ${isFollowing ? 'Following (Tap to Unfollow)' : 'Follow Student'}
-                   </button>`
-                : ''
-            }
-          </div>
-        </div>
-      </div>
-    `;
   } else if (state.showIosGuide) {
     html += `
       <div class="modal-backdrop" data-close-overlay="ios">
@@ -2498,6 +2321,23 @@ function renderOverlays() {
               <button type="submit" class="btn btn-primary">Save</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+  } else if (state.activeAlarmAlert) {
+    const a = state.activeAlarmAlert;
+    html += `
+      <div class="modal-backdrop">
+        <div class="modal-card alarm-ringing-card" role="alertdialog" aria-modal="true" aria-label="Alarm ringing">
+          <div class="row-gap">
+            <div class="auth-logo" aria-hidden="true">⏰</div>
+            <div>
+              <p class="kicker">Scheduled OJT Alarm</p>
+              <h3>${escapeHtml(a.title)}</h3>
+            </div>
+          </div>
+          <p class="text-base">${escapeHtml(a.body)}</p>
+          <button type="button" class="btn btn-primary btn-full" id="dismiss-alarm-btn">Dismiss Alarm</button>
         </div>
       </div>
     `;
@@ -2562,7 +2402,6 @@ function render() {
     { id: 'dashboard', label: 'Dashboard', icon: '◐' },
     { id: 'log', label: 'Log', icon: '✎' },
     { id: 'calendar', label: 'Calendar', icon: '▦' },
-    { id: 'students', label: 'Students', icon: '◎' },
     { id: 'settings', label: 'Profile', icon: '⚙' }
   ];
 
@@ -2570,7 +2409,6 @@ function render() {
   if (state.activeTab === 'dashboard') mainContent = renderDashboard();
   else if (state.activeTab === 'log') mainContent = renderLogTab();
   else if (state.activeTab === 'calendar') mainContent = renderCalendarTab();
-  else if (state.activeTab === 'students') mainContent = renderStudentsTab();
   else mainContent = renderSettingsTab();
 
   rootEl.innerHTML = `
@@ -2633,24 +2471,17 @@ function startLiveClockIntervalIfNeeded() {
 }
 
 function startReminderWatcher() {
-  setInterval(() => {
-    if (!state.user || !state.settings?.reminder_enabled) return;
-    const today = todayISO();
-    if (state.reminderNotifiedDate === today) return;
-    if (shouldShowDailyReminder()) {
-      state.reminderNotifiedDate = today;
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        try {
-          new Notification('OJT Digital Journal', {
-            body: "Don't forget to log today's OJT hours and tasks before heading out!"
-          });
-        } catch {
-          // ignore
-        }
-      }
-      if (state.activeTab === 'dashboard') render();
+  if (!state.user) return;
+  startAlarmScheduler({
+    getUserId: () => state.user?.id,
+    getAlarms: () => state.alarms,
+    getSettings: () => state.settings,
+    getEntries: () => state.entries,
+    onTrigger: (item) => {
+      state.activeAlarmAlert = item;
+      render();
     }
-  }, 60000);
+  });
 }
 
 async function handleSaveEntry(formEl) {
@@ -2698,10 +2529,10 @@ async function handleSaveEntry(formEl) {
     mood: String(fd.get('mood') || '😊'),
     energy: Number(fd.get('energy') || 3),
     photo_data_url: state.draftPhotoDataUrl || '',
-    photo_path: existing?.photo_path || null,
-    photo_synced: state.draftPhotoDataUrl ? false : Boolean(existing?.photo_path),
+    photo_path: state.draftPhotoRemoved ? null : (existing?.photo_path || null),
+    photo_synced: state.draftPhotoDataUrl ? false : (!state.draftPhotoRemoved && Boolean(existing?.photo_path)),
     supervisor_remarks: String(fd.get('supervisor_remarks') || '').trim(),
-    is_shared: fd.get('is_shared') === 'on',
+    is_shared: false,
     deleted_at: null,
     updated_at: now,
     created_at: existing?.created_at || now
@@ -2717,9 +2548,125 @@ async function handleSaveEntry(formEl) {
 
   await enqueueSync('journal_entries', 'upsert', record.id, record);
   await syncProfileSummaryMetrics(true);
-  await loadSharedJournals(false);
   showToast(existing ? 'Journal updated!' : 'Journal saved!', 'success');
   render();
+}
+
+function loadImageDimensions(src) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth || 4, height: img.naturalHeight || 3 });
+    img.onerror = () => resolve({ width: 4, height: 3 });
+    img.src = src;
+  });
+}
+
+function imageFormatFromDataUrl(dataUrl) {
+  if (/^data:image\/png/i.test(dataUrl)) return 'PNG';
+  if (/^data:image\/webp/i.test(dataUrl)) return 'WEBP';
+  return 'JPEG';
+}
+
+async function downloadDatesPicturesPdf() {
+  const allChrono = state.entries
+    .slice()
+    .sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1));
+  const items = state.photoDocOnlyWithImages
+    ? allChrono.filter((e) => Boolean(safeImageSrc(e.photo_data_url)))
+    : allChrono;
+
+  if (items.length === 0) {
+    showToast(
+      state.photoDocOnlyWithImages
+        ? 'No OJT dates have attached pictures yet.'
+        : 'No OJT dates logged yet.',
+      'error'
+    );
+    return;
+  }
+
+  try {
+    showToast('Generating PDF...', 'info');
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const margin = 12;
+    const cols = 2;
+    const rowsPerPage = 3;
+    const colGap = 8;
+    const rowGap = 8;
+    const headerH = 16;
+    const cellW = (pageW - margin * 2 - colGap) / cols;
+    const cellH = (pageH - margin * 2 - headerH - rowGap * (rowsPerPage - 1)) / rowsPerPage;
+    const perPage = cols * rowsPerPage;
+    const totalPages = Math.ceil(items.length / perPage);
+
+    const drawPageHeader = (pageNum) => {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(13);
+      doc.setTextColor(15, 23, 42);
+      doc.text('OJT Dates & Pictures Documentation', margin, margin + 5);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`Page ${pageNum} of ${totalPages}`, pageW - margin, margin + 5, { align: 'right' });
+
+      doc.setDrawColor(226, 232, 240);
+      doc.line(margin, margin + 9, pageW - margin, margin + 9);
+    };
+
+    for (let i = 0; i < items.length; i++) {
+      const slot = i % perPage;
+      if (slot === 0) {
+        if (i > 0) doc.addPage();
+        drawPageHeader(Math.floor(i / perPage) + 1);
+      }
+
+      const col = slot % cols;
+      const row = Math.floor(slot / cols);
+      const x = margin + col * (cellW + colGap);
+      const y = margin + headerH + row * (cellH + rowGap);
+
+      doc.setDrawColor(203, 213, 225);
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(x, y, cellW, cellH, 2.5, 2.5, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatDatePretty(items[i].entry_date), x + 4, y + 7);
+
+      const boxX = x + 4;
+      const boxY = y + 10.5;
+      const boxW = cellW - 8;
+      const boxH = cellH - 14.5;
+
+      const src = safeImageSrc(items[i].photo_data_url);
+      if (src) {
+        const dims = await loadImageDimensions(src);
+        const ratio = Math.min(boxW / dims.width, boxH / dims.height);
+        const drawW = dims.width * ratio;
+        const drawH = dims.height * ratio;
+        const imgX = boxX + (boxW - drawW) / 2;
+        const imgY = boxY + (boxH - drawH) / 2;
+        doc.addImage(src, imageFormatFromDataUrl(src), imgX, imgY, drawW, drawH);
+      } else {
+        doc.setDrawColor(226, 232, 240);
+        doc.setFillColor(248, 250, 252);
+        doc.roundedRect(boxX, boxY, boxW, boxH, 1.5, 1.5, 'FD');
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(148, 163, 184);
+        doc.text('No picture attached', boxX + boxW / 2, boxY + boxH / 2, { align: 'center', baseline: 'middle' });
+      }
+    }
+
+    doc.save(`ojt-dates-pictures-${todayISO()}.pdf`);
+    showToast('PDF downloaded!', 'success');
+  } catch (err) {
+    showToast(err?.message || 'Could not generate PDF.', 'error');
+  }
 }
 
 function attachGlobalListeners() {
@@ -2733,7 +2680,6 @@ function attachGlobalListeners() {
       const kind = closeBtn.getAttribute('data-close-overlay');
       if (kind === 'cal') state.selectedCalendarDate = null;
       if (kind === 'view') state.viewingEntry = null;
-      if (kind === 'student') state.selectedStudent = null;
       if (kind === 'ios') state.showIosGuide = false;
       if (kind === 'confirm') state.confirmDialog = null;
       if (kind === 'cloud') state.showCloudModal = false;
@@ -2799,18 +2745,6 @@ function attachGlobalListeners() {
     if (navBtn) {
       e.preventDefault();
       state.activeTab = navBtn.getAttribute('data-nav-tab');
-      if (state.activeTab === 'students') loadCommunity();
-      if (state.activeTab === 'dashboard') {
-        loadCommunity(true);
-        loadSharedJournals(true);
-      }
-      render();
-      return;
-    }
-
-    if (target.id === 'refresh-shared-journals-btn') {
-      await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
-      showToast('Shared journals refreshed.', 'info');
       render();
       return;
     }
@@ -2826,6 +2760,20 @@ function attachGlobalListeners() {
       state.activeTab = 'settings';
       state.settingsSubTab = 'reports';
       render();
+      return;
+    }
+
+    if (target.closest('[data-open-alarms]')) {
+      state.activeTab = 'settings';
+      state.settingsSubTab = 'schedule';
+      render();
+      return;
+    }
+
+    if (target.id === 'dismiss-alarm-btn') {
+      stopAlarmChime();
+      state.activeAlarmAlert = null;
+      renderOverlays();
       return;
     }
 
@@ -2921,6 +2869,7 @@ function attachGlobalListeners() {
     if (target.id === 'remove-draft-photo') {
       captureEntryFormDraft();
       state.draftPhotoDataUrl = '';
+      state.draftPhotoRemoved = true;
       render();
       return;
     }
@@ -2931,7 +2880,7 @@ function attachGlobalListeners() {
       return;
     }
 
-    // View Own or Shared Entry
+    // View Own Entry
     const viewOwnBtn = target.closest('[data-view-own-entry]');
     if (viewOwnBtn) {
       const id = viewOwnBtn.getAttribute('data-view-own-entry');
@@ -2942,28 +2891,6 @@ function attachGlobalListeners() {
           authorName: state.profile?.display_name || 'My Journal',
           authorUsername: state.profile?.username || '',
           isOwn: true
-        };
-        renderOverlays();
-      }
-      return;
-    }
-
-    const viewSharedBtn = target.closest('[data-view-shared-entry]');
-    if (viewSharedBtn) {
-      const id = viewSharedBtn.getAttribute('data-view-shared-entry');
-      const entry =
-        (state.sharedJournals.entries || []).find((x) => x.id === id) ||
-        state.entries.find((x) => x.id === id);
-      if (entry) {
-        const isOwn = entry.user_id === state.user?.id;
-        const author = isOwn
-          ? state.profile
-          : (state.community.students || []).find((s) => s.id === entry.user_id);
-        state.viewingEntry = {
-          entry,
-          authorName: author?.display_name || author?.username || 'OJT Student',
-          authorUsername: author?.username || '',
-          isOwn
         };
         renderOverlays();
       }
@@ -2997,7 +2924,6 @@ function attachGlobalListeners() {
         state.selectedCalendarDate = null;
         await enqueueSync('journal_entries', 'upsert', id, tomb);
         await syncProfileSummaryMetrics(true);
-        await loadSharedJournals(false);
         showToast('Journal deleted.', 'info');
         render();
       });
@@ -3041,54 +2967,6 @@ function attachGlobalListeners() {
       startNewOrEditEntry(null, dt);
       state.activeTab = 'log';
       render();
-      return;
-    }
-
-    // Community actions
-    if (target.id === 'refresh-students-btn') {
-      await loadCommunity();
-      showToast('Student directory refreshed.', 'info');
-      return;
-    }
-    if (target.id === 'toggle-classmates-btn') {
-      state.communityFilters.classmatesOnly = !state.communityFilters.classmatesOnly;
-      render();
-      return;
-    }
-    if (target.id === 'toggle-following-btn') {
-      state.communityFilters.followingOnly = !state.communityFilters.followingOnly;
-      render();
-      return;
-    }
-    if (target.id === 'toggle-leaderboard-btn') {
-      state.communityFilters.showLeaderboard = !state.communityFilters.showLeaderboard;
-      render();
-      return;
-    }
-    const openStudent = target.closest('[data-open-student]');
-    if (openStudent) {
-      const id = openStudent.getAttribute('data-open-student');
-      state.selectedStudent = state.community.students.find((s) => s.id === id) || null;
-      renderOverlays();
-      return;
-    }
-    const followBtn = target.closest('[data-toggle-follow]');
-    if (followBtn) {
-      const targetId = followBtn.getAttribute('data-toggle-follow');
-      const existing = state.connections.find((c) => c.following_id === targetId);
-      const now = new Date().toISOString();
-      if (existing) {
-        const tomb = { ...existing, deleted_at: now, updated_at: now };
-        await dbPut('connections', tomb);
-        state.connections = state.connections.filter((c) => c.following_id !== targetId);
-        await enqueueSync('connections', 'upsert', tomb.id, tomb);
-      } else {
-        const rec = { id: `${state.user.id}_${targetId}`, follower_id: state.user.id, following_id: targetId, deleted_at: null, updated_at: now, created_at: now };
-        await dbPut('connections', rec);
-        state.connections.push(rec);
-        await enqueueSync('connections', 'upsert', rec.id, rec);
-      }
-      renderOverlays();
       return;
     }
 
@@ -3161,7 +3039,20 @@ function attachGlobalListeners() {
       }
       return;
     }
+    if (target.id === 'download-photos-pdf-btn') {
+      await downloadDatesPicturesPdf();
+      return;
+    }
+    if (target.id === 'print-photos-pdf-btn') {
+      document.body.classList.add('print-photos-only');
+      const cleanupPrint = () => document.body.classList.remove('print-photos-only');
+      window.addEventListener('afterprint', cleanupPrint, { once: true });
+      window.print();
+      setTimeout(cleanupPrint, 1000);
+      return;
+    }
     if (target.id === 'print-report-btn') {
+      document.body.classList.remove('print-photos-only');
       window.print();
       return;
     }
@@ -3199,12 +3090,45 @@ function attachGlobalListeners() {
     }
 
     if (target.id === 'enable-browser-notif-btn') {
+      unlockAlarmAudio();
       if (typeof Notification === 'undefined') {
         showToast('Notifications are not supported in this browser.', 'error');
         return;
       }
       const perm = await Notification.requestPermission();
-      showToast(perm === 'granted' ? 'Daily reminder notifications enabled!' : 'Notification permission declined.', perm === 'granted' ? 'success' : 'info');
+      if (perm === 'granted') {
+        await syncAlarmsWithServiceWorker(state.alarms, state.settings);
+      }
+      showToast(perm === 'granted' ? 'Alarm notifications allowed!' : 'Notification permission declined or blocked.', perm === 'granted' ? 'success' : 'info');
+      render();
+      return;
+    }
+
+    if (target.id === 'test-alarm-btn') {
+      unlockAlarmAudio();
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        await Notification.requestPermission();
+      }
+      playAlarmChime(8000);
+      await showOsAlarmNotification('Test Break & Lunch Alarm', 'Your OJT Break & Lunch alarm sound and banner are working!', 'ojt-alarm-test');
+      state.activeAlarmAlert = {
+        kind: 'test',
+        title: 'Test Alarm Ringing',
+        body: 'Your break & lunch alarm sound and notification are working!'
+      };
+      renderOverlays();
+      return;
+    }
+
+    if (target.id === 'export-alarm-ics-btn') {
+      const al = state.alarms || defaultAlarmsForUser(state.user?.id);
+      if (!al.break_enabled && !al.lunch_enabled && !al.afternoon_enabled) {
+        showToast('Enable at least one Break or Lunch alarm and save first.', 'error');
+        return;
+      }
+      const ics = buildBreakLunchIcs(al, state.settings);
+      downloadBlob(new Blob([ics], { type: 'text/calendar;charset=utf-8' }), 'ojt-break-lunch-alarms.ics');
+      showToast('Calendar alarm file downloaded! Open it to add to your phone Calendar.', 'success');
       return;
     }
 
@@ -3228,7 +3152,9 @@ function attachGlobalListeners() {
       const res = await flushSyncQueue(true);
       if (state.user?.mode === 'supabase') {
         await pullRemoteState(state.user.id);
-        await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
+        const allEntries = await dbGetAll('entries');
+        state.entries = allEntries.filter((e) => e.user_id === state.user.id && !e.deleted_at);
+        state.entries = await hydrateMissingEntryPhotos(state.entries);
       }
       const remaining = await refreshQueueMetrics();
       if (res.failed > 0 || remaining > 0) {
@@ -3297,6 +3223,35 @@ function attachGlobalListeners() {
       return;
     }
 
+    if (form.id === 'alarms-settings-form') {
+      unlockAlarmAudio();
+      const fd = new FormData(form);
+      const nextAlarms = {
+        user_id: state.user.id,
+        break_enabled: fd.get('break_enabled') === 'on',
+        break_time: String(fd.get('break_time') || '10:00'),
+        break_minutes: Math.max(1, Number(fd.get('break_minutes') || 15)),
+        lunch_enabled: fd.get('lunch_enabled') === 'on',
+        lunch_time: String(fd.get('lunch_time') || '12:00'),
+        afternoon_enabled: fd.get('afternoon_enabled') === 'on',
+        afternoon_time: String(fd.get('afternoon_time') || '15:00'),
+        afternoon_minutes: Math.max(1, Number(fd.get('afternoon_minutes') || 15)),
+        working_days_only: fd.get('working_days_only') === 'on',
+        sound_enabled: fd.get('sound_enabled') === 'on',
+        updated_at: new Date().toISOString()
+      };
+      state.alarms = nextAlarms;
+      await kvSet(`alarms:${state.user.id}`, nextAlarms);
+
+      if ((nextAlarms.break_enabled || nextAlarms.lunch_enabled || nextAlarms.afternoon_enabled) && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        await Notification.requestPermission();
+      }
+      startReminderWatcher();
+      showToast('Break & lunch alarms saved!', 'success');
+      render();
+      return;
+    }
+
     if (form.id === 'setup-wizard-form' || form.id === 'schedule-settings-form') {
       const fd = new FormData(form);
       const workingDays = fd.getAll('working_days').map(Number);
@@ -3318,6 +3273,7 @@ function attachGlobalListeners() {
       await kvSet(`settings:${state.user.id}`, nextSettings);
       await enqueueSync('ojt_settings', 'upsert', state.user.id, nextSettings);
       await syncProfileSummaryMetrics(true);
+      startReminderWatcher();
       showToast('OJT schedule saved!', 'success');
       render();
       return;
@@ -3342,20 +3298,6 @@ function attachGlobalListeners() {
       await kvSet(`profile:${state.user.id}`, state.profile);
       await enqueueSync('profiles', 'upsert', state.profile.id, state.profile);
       showToast('Profile saved!', 'success');
-      render();
-      return;
-    }
-
-    if (form.id === 'privacy-form') {
-      const fd = new FormData(form);
-      const priv = {};
-      Object.keys(DEFAULT_PRIVACY).forEach((k) => {
-        priv[k] = fd.get(k) === 'on';
-      });
-      state.profile = { ...state.profile, privacy_settings: priv, updated_at: new Date().toISOString() };
-      await kvSet(`profile:${state.user.id}`, state.profile);
-      await enqueueSync('profiles', 'upsert', state.profile.id, state.profile);
-      showToast('Privacy settings updated.', 'success');
       render();
       return;
     }
@@ -3478,16 +3420,6 @@ function attachGlobalListeners() {
       }
       return;
     }
-
-    if (t.id === 'student-search') {
-      state.communityFilters.q = t.value;
-      render();
-      const ref = document.getElementById('student-search');
-      if (ref) {
-        ref.focus();
-        ref.setSelectionRange(ref.value.length, ref.value.length);
-      }
-    }
   });
 
   document.addEventListener('change', async (e) => {
@@ -3497,11 +3429,8 @@ function attachGlobalListeners() {
     if (t.id === 'log-filter-attendance') {
       state.logFilters.attendance = t.value;
       render();
-    } else if (t.id === 'student-filter-company') {
-      state.communityFilters.company = t.value;
-      render();
-    } else if (t.id === 'student-filter-school') {
-      state.communityFilters.school = t.value;
+    } else if (t.id === 'toggle-photos-only') {
+      state.photoDocOnlyWithImages = t.checked;
       render();
     } else if (t.id === 'weekly-summary-select') {
       state.selectedWeekStart = t.value;
@@ -3520,6 +3449,7 @@ function attachGlobalListeners() {
       try {
         captureEntryFormDraft();
         state.draftPhotoDataUrl = await compressImage(t.files[0], 960, 0.72);
+        state.draftPhotoRemoved = false;
         render();
       } catch (err) {
         showToast(err.message || 'Could not process image.', 'error');

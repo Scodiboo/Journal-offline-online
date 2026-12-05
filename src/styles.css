@@ -170,7 +170,7 @@ p { margin: 0; }
   backdrop-filter: blur(10px);
   border-top: 1px solid var(--border-subtle);
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .bottom-tab {
@@ -898,6 +898,36 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
   gap: 2px;
 }
 
+.alarm-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.alarm-row {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.alarm-inputs {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+@media (min-width: 640px) {
+  .alarm-inputs { grid-template-columns: 1fr 1fr; }
+}
+
+.alarm-ringing-card {
+  border-color: var(--accent);
+}
+
 .entries-feed {
   display: flex;
   flex-direction: column;
@@ -1167,15 +1197,76 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
 .toast-leave { opacity: 0; transform: translateY(-6px); }
 
 /* ============================================================================
- * PRINT / PDF REPORT LAYOUT
+ * OJT DATES & PICTURES DASHBOARD + PRINT / PDF REPORT LAYOUT
  * ============================================================================ */
+
+.photo-doc-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+@media (min-width: 640px) {
+  .photo-doc-grid { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media (min-width: 960px) {
+  .photo-doc-grid { grid-template-columns: repeat(3, 1fr); }
+}
+
+.photo-doc-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.photo-doc-date {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.photo-doc-img-wrap {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.photo-doc-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.photo-doc-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 12px;
+}
 
 @media print {
   body { background: #ffffff !important; color: #000000 !important; }
-  .topbar, .bottom-nav, .subtabs, .btn, #toast-host, #modal-host { display: none !important; }
+  .topbar, .bottom-nav, .subtabs, .btn, #toast-host, #modal-host, .no-print { display: none !important; }
   .app-main { padding: 0 !important; max-width: 100% !important; }
   .card { border: none !important; box-shadow: none !important; padding: 0 !important; }
-  .card:not(:has(.print-report-area)) { display: none !important; }
+  body:not(.print-photos-only) .card:not(:has(.print-report-area)) { display: none !important; }
+  body.print-photos-only .card:not(#ojt-photo-print-section) { display: none !important; }
+  body.print-photos-only .dashboard-grid { display: none !important; }
+  body.print-photos-only #ojt-photo-print-section { display: flex !important; }
   .narrative-preview { max-height: none !important; background: #ffffff !important; padding: 0 !important; }
   .print-only-header { display: block !important; margin-bottom: 16px; border-bottom: 2px solid #000; padding-bottom: 8px; }
+  .photo-doc-grid { grid-template-columns: repeat(2, 1fr) !important; gap: 12px !important; }
+  .photo-doc-card { break-inside: avoid; page-break-inside: avoid; border: 1px solid #cbd5e1 !important; background: #ffffff !important; }
+  .photo-doc-date { color: #000000 !important; }
 }

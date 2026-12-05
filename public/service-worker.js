@@ -4,7 +4,7 @@
  * ============================================================================
  */
 
-const CACHE_NAME = 'ojt-journal-shell-v1';
+const CACHE_NAME = 'ojt-journal-shell-v2';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',
@@ -78,5 +78,144 @@ self.addEventListener('fetch', (event) => {
         return cached || networkFetch;
       })
     );
+  }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow('/');
+    })
+  );
+});
+
+function readKvFromIndexedDb(key) {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('ojt_digital_journal_v1', 1);
+      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('kv')) {
+          resolve(null);
+          return;
+        }
+        const tx = db.transaction('kv', 'readonly');
+        const getReq = tx.objectStore('kv').get(key);
+        getReq.onerror = () => resolve(null);
+        getReq.onsuccess = () => resolve(getReq.result ? getReq.result.value : null);
+      };
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function writeKvToIndexedDb(key, value) {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('ojt_digital_journal_v1', 1);
+      req.onerror = () => resolve(false);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('kv')) {
+          resolve(false);
+          return;
+        }
+        const tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put({ key, value, updated_at: new Date().toISOString() });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      };
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function swTodayIso() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+async function runSwAlarmCheck() {
+  const user = await readKvFromIndexedDb('active_session_user');
+  if (!user || !user.id) return;
+
+  const [alarms, settings, firedMapRaw] = await Promise.all([
+    readKvFromIndexedDb(`alarms:${user.id}`),
+    readKvFromIndexedDb(`settings:${user.id}`),
+    readKvFromIndexedDb(`alarm_fired:${user.id}`)
+  ]);
+  if (!alarms) return;
+
+  const today = swTodayIso();
+  const now = new Date();
+  const nowTotalMin = now.getHours() * 60 + now.getMinutes();
+
+  if (alarms.working_days_only && settings) {
+    const workingDays = Array.isArray(settings.working_days) && settings.working_days.length
+      ? settings.working_days
+      : [1, 2, 3, 4, 5];
+    if (!workingDays.includes(now.getDay())) return;
+    const holidays = Array.isArray(settings.holidays) ? settings.holidays : [];
+    if (holidays.some((h) => (typeof h === 'string' ? h : h.date) === today)) return;
+  }
+
+  const firedMap = firedMapRaw && typeof firedMapRaw === 'object' ? { ...firedMapRaw } : {};
+  const candidates = [];
+  if (alarms.break_enabled && alarms.break_time) {
+    candidates.push({ kind: 'break', time: alarms.break_time, title: 'Break Time!', body: `Time for your ${alarms.break_minutes || 15}-minute break.` });
+  }
+  if (alarms.lunch_enabled && alarms.lunch_time) {
+    candidates.push({ kind: 'lunch', time: alarms.lunch_time, title: 'Lunch Break!', body: `Time for your ${(settings && settings.lunch_minutes) || 60}-minute lunch break.` });
+  }
+  if (alarms.afternoon_enabled && alarms.afternoon_time) {
+    candidates.push({ kind: 'afternoon', time: alarms.afternoon_time, title: 'Afternoon Break!', body: `Time for your ${alarms.afternoon_minutes || 15}-minute afternoon break.` });
+  }
+
+  let changed = false;
+  for (const c of candidates) {
+    const parts = String(c.time).split(':').map(Number);
+    if (parts.length !== 2) continue;
+    const targetMin = parts[0] * 60 + parts[1];
+    const key = `${today}:${c.kind}:${c.time}`;
+    if (firedMap[key]) continue;
+    if (nowTotalMin >= targetMin && nowTotalMin <= targetMin + 5) {
+      firedMap[key] = new Date().toISOString();
+      changed = true;
+      await self.registration.showNotification(c.title, {
+        body: c.body,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        tag: `ojt-alarm-${c.kind}`,
+        renotify: true,
+        requireInteraction: true,
+        vibrate: [250, 120, 250, 120, 400],
+        data: { url: '/' }
+      });
+    }
+  }
+  if (changed) {
+    await writeKvToIndexedDb(`alarm_fired:${user.id}`, firedMap);
+  }
+}
+
+self.addEventListener('periodicsync', (event) => {
+  if (event.tag === 'ojt-break-lunch-check') {
+    event.waitUntil(runSwAlarmCheck());
+  }
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'CHECK_ALARMS') {
+    event.waitUntil(runSwAlarmCheck());
   }
 });

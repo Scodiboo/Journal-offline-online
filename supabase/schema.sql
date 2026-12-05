@@ -142,6 +142,33 @@ CREATE TABLE IF NOT EXISTS public.journal_entries (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Ensure columns exist even if an older public.journal_entries table already existed
+ALTER TABLE public.journal_entries
+  ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES auth.users(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS entry_date date,
+  ADD COLUMN IF NOT EXISTS time_in text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS time_out text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS break_minutes integer NOT NULL DEFAULT 60,
+  ADD COLUMN IF NOT EXISTS hours_worked numeric(6,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS overtime_hours numeric(6,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS undertime_hours numeric(6,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS attendance_type text NOT NULL DEFAULT 'Present',
+  ADD COLUMN IF NOT EXISTS tasks jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS skills jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS tools jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS problems text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS solutions text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS learnings text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS plans_tomorrow text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS mood text NOT NULL DEFAULT '😊',
+  ADD COLUMN IF NOT EXISTS energy integer NOT NULL DEFAULT 3,
+  ADD COLUMN IF NOT EXISTS photo_path text,
+  ADD COLUMN IF NOT EXISTS supervisor_remarks text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS is_shared boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+
 -- Prevent duplicate active entries for the same student and date
 CREATE UNIQUE INDEX IF NOT EXISTS uniq_journal_user_date_active
   ON public.journal_entries (user_id, entry_date)
@@ -163,6 +190,16 @@ CREATE TABLE IF NOT EXISTS public.todos (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.todos
+  ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES auth.users(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS title text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS priority text NOT NULL DEFAULT 'Medium',
+  ADD COLUMN IF NOT EXISTS due_date date,
+  ADD COLUMN IF NOT EXISTS done boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+
 CREATE INDEX IF NOT EXISTS idx_todos_user_updated ON public.todos (user_id, updated_at DESC);
 
 -- 6. CONTACTS TABLE (Supervisors & colleagues — strictly private)
@@ -180,6 +217,18 @@ CREATE TABLE IF NOT EXISTS public.contacts (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.contacts
+  ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES auth.users(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'Colleague',
+  ADD COLUMN IF NOT EXISTS company text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS email text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS notes text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+
 CREATE INDEX IF NOT EXISTS idx_contacts_user_updated ON public.contacts (user_id, updated_at DESC);
 
 -- 7. COMMUNITY CONNECTIONS (Follow / Friend list)
@@ -192,6 +241,13 @@ CREATE TABLE IF NOT EXISTS public.connections (
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (follower_id, following_id)
 );
+
+ALTER TABLE public.connections
+  ADD COLUMN IF NOT EXISTS follower_id uuid REFERENCES auth.users(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS following_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 
 -- ============================================================================
 -- 8. ROW LEVEL SECURITY (RLS) POLICIES
@@ -398,3 +454,6 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN
   NULL;
 END $$;
+
+-- 12. REFRESH POSTGREST SCHEMA CACHE
+NOTIFY pgrst, 'reload schema';

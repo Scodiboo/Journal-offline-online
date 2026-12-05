@@ -1,3 +1,4 @@
+import './ads.js';
 // Rewarded "1 hour ad-free" button. Only shows inside the Android APK.
 function setupAdButton() {
   const ads = window.OjtAds;

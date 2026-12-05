@@ -97,6 +97,9 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 
             addJavascriptInterface(OjtAndroidBridge(this@MainActivity), "OjtAndroid")
+            if (BuildConfig.ENABLE_ADS) {
+                addJavascriptInterface(OjtAdsBridge(this@MainActivity, this), "OjtAds")
+            }
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -183,7 +186,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(rootContainer)
-        webView.loadUrl("https://appassets.androidplatform.net/index.html")
+        webView.loadUrl("https://appassets.androidplatform.net/${BuildConfig.START_PAGE}")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

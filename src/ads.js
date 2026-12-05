@@ -1,53 +1,92 @@
-import './ads.js';
-// Rewarded "1 hour ad-free" button. Only shows inside the Android APK.
-function setupAdButton() {
-  const ads = window.OjtAds;
-  if (!ads) return; // running in a browser, no ads
+// Rewarded "1 hour ad-free" and Pro / Lifetime entitlement helpers.
+// Rendered exclusively inside the dedicated Ad-Free Pass section (no floating button).
 
-  const btn = document.createElement('button');
-  btn.id = 'ojt-ad-btn';
-  btn.style.cssText = [
-    'position:fixed',
-    'right:12px',
-    'bottom:calc(12px + env(safe-area-inset-bottom, 0px))',
-    'z-index:9999',
-    'padding:10px 14px',
-    'border:none',
-    'border-radius:999px',
-    'background:#4f46e5',
-    'color:#fff',
-    'font-size:14px',
-    'box-shadow:0 2px 8px rgba(0,0,0,.3)',
-  ].join(';');
+const adListeners = new Set();
+let listenerWired = false;
+let adTimerStarted = false;
 
-  const update = () => {
-    if (ads.isAdFree()) {
-      btn.textContent = 'Ad-free: ' + ads.minutesLeft() + ' min left';
-      btn.disabled = true;
-      btn.style.opacity = '0.7';
-    } else {
-      btn.textContent = 'Watch ad: 1 hour ad-free';
-      btn.disabled = false;
-      btn.style.opacity = '1';
-    }
-  };
-
-  btn.addEventListener('click', () => ads.showRewarded());
-
-  window.onOjtAdResult = (result) => {
-    if (result === 'not_ready') {
-      alert('Ad is still loading, try again in a moment.');
-    }
-    update();
-  };
-
-  document.body.appendChild(btn);
-  update();
-  setInterval(update, 30000);
+export function hasNativeAdsBridge() {
+  return typeof window !== 'undefined' && Boolean(window.OjtAds);
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', setupAdButton);
-} else {
-  setupAdButton();
+export function isProOrLifetimeProfile(profile) {
+  if (!profile) return { isLifetime: false, isPro: false, hasPaidAccess: false, expiresAt: null };
+  const tier = String(profile.access_tier || 'free').toLowerCase();
+  if (tier === 'lifetime') {
+    return { isLifetime: true, isPro: false, hasPaidAccess: true, expiresAt: null };
+  }
+  if (tier === 'pro') {
+    const expiresAt = profile.access_expires_at || null;
+    const active = !expiresAt || new Date(expiresAt).getTime() > Date.now();
+    return { isLifetime: false, isPro: active, hasPaidAccess: active, expiresAt };
+  }
+  return { isLifetime: false, isPro: false, hasPaidAccess: false, expiresAt: null };
+}
+
+export function getAdFreeStatus(profile) {
+  const ads = typeof window !== 'undefined' ? window.OjtAds : null;
+  const plan = isProOrLifetimeProfile(profile);
+  let rewardMinutesLeft = 0;
+  let isReady = false;
+
+  if (ads) {
+    try {
+      if (ads.isAdFree?.()) {
+        rewardMinutesLeft = Math.max(0, Number(ads.minutesLeft?.() || 0));
+      }
+      isReady = Boolean(ads.isReady?.());
+    } catch {
+      rewardMinutesLeft = 0;
+      isReady = false;
+    }
+  }
+
+  return {
+    nativeBridgeAvailable: Boolean(ads),
+    isLifetime: plan.isLifetime,
+    isPro: plan.isPro,
+    hasPaidAccess: plan.hasPaidAccess,
+    expiresAt: plan.expiresAt,
+    rewardMinutesLeft,
+    isAdFree: plan.hasPaidAccess || rewardMinutesLeft > 0,
+    isReady
+  };
+}
+
+export function initAdsListener(fn) {
+  adListeners.add(fn);
+
+  if (!listenerWired && typeof window !== 'undefined') {
+    listenerWired = true;
+    window.onOjtAdResult = (result) => {
+      adListeners.forEach((listener) => listener(result));
+    };
+  }
+
+  if (!adTimerStarted && typeof window !== 'undefined') {
+    adTimerStarted = true;
+    setInterval(() => {
+      if (window.OjtAds?.isAdFree?.()) {
+        adListeners.forEach((listener) => listener('tick'));
+      }
+    }, 30000);
+  }
+
+  return () => adListeners.delete(fn);
+}
+
+export function triggerRewardedAd() {
+  const ads = typeof window !== 'undefined' ? window.OjtAds : null;
+  if (!ads || typeof ads.showRewarded !== 'function') {
+    return false;
+  }
+  ads.showRewarded();
+  return true;
+}
+
+export function refreshNativeAd() {
+  const ads = typeof window !== 'undefined' ? window.OjtAds : null;
+  if (ads && typeof ads.refreshAd === 'function') {
+    ads.refreshAd();
+  }
 }

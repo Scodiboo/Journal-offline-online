@@ -16,7 +16,12 @@
  */
 
 import { jsPDF } from 'jspdf';
-import './ads.js';
+import {
+  getAdFreeStatus,
+  initAdsListener,
+  refreshNativeAd,
+  triggerRewardedAd
+} from './ads.js';
 
 import {
   compressImage,
@@ -43,13 +48,15 @@ import {
 import {
   enqueueSync,
   exportLocalBackup,
+  fetchMyEntitlement,
   flushSyncQueue,
   getSupabase,
   hydrateMissingEntryPhotos,
   importLocalBackup,
   initSupabaseClient,
   pullRemoteState,
-  refreshQueueMetrics
+  refreshQueueMetrics,
+  sendPresenceHeartbeat
 } from './sync.js';
 import {
   defaultAlarmsForUser,
@@ -89,6 +96,7 @@ const state = {
   timer: null, // { startedAtMs, date, timeIn, breakMinutes }
   timerInterval: null,
   alarmTickerInterval: null,
+  presenceInterval: null,
   editingEntryId: null,
   viewingEntry: null, // { entry, authorName, authorUsername, isOwn }
   draftForm: null,
@@ -307,6 +315,10 @@ function defaultProfileForUser(userId, username, displayName) {
     badges: [],
     is_online: false,
     last_seen_at: new Date().toISOString(),
+    access_tier: 'free',
+    access_granted_at: null,
+    access_expires_at: null,
+    granted_by: null,
     updated_at: new Date().toISOString()
   };
 }
@@ -353,11 +365,43 @@ async function loadUserWorkspace(userId) {
     state.entries = await hydrateMissingEntryPhotos(state.entries);
   }
 
+  await refreshEntitlementState();
   await syncProfileSummaryMetrics(false);
   await refreshQueueMetrics();
   startLiveClockIntervalIfNeeded();
   startAlarmCountdownTicker();
   startReminderWatcher();
+  startPresenceHeartbeat();
+}
+
+async function refreshEntitlementState() {
+  if (!state.user || state.user.mode !== 'supabase' || !state.profile) return;
+  const ent = await fetchMyEntitlement();
+  if (!ent) return;
+  const changed =
+    state.profile.access_tier !== ent.access_tier ||
+    (state.profile.access_expires_at || null) !== (ent.access_expires_at || null);
+  if (changed) {
+    state.profile = {
+      ...state.profile,
+      access_tier: ent.access_tier || 'free',
+      access_granted_at: ent.access_granted_at || null,
+      access_expires_at: ent.access_expires_at || null
+    };
+    await kvSet(`profile:${state.user.id}`, state.profile);
+  }
+}
+
+function startPresenceHeartbeat() {
+  clearInterval(state.presenceInterval);
+  if (!state.user || state.user.mode !== 'supabase') return;
+  sendPresenceHeartbeat(true);
+  state.presenceInterval = setInterval(async () => {
+    if (document.visibilityState === 'visible' && navigator.onLine) {
+      await sendPresenceHeartbeat(true);
+      await refreshEntitlementState();
+    }
+  }, 35000);
 }
 
 /**
@@ -566,9 +610,12 @@ async function tryLocalLogin(identifier, password) {
 
 async function handleSignOut() {
   stopAlarmScheduler();
+  clearInterval(state.presenceInterval);
+  state.presenceInterval = null;
   const sb = getSupabase();
   if (sb && navigator.onLine && state.user?.mode === 'supabase') {
     try {
+      await sendPresenceHeartbeat(false);
       await sb.auth.signOut();
     } catch {
       // ignore
@@ -1715,6 +1762,62 @@ function renderReportsSection() {
   `;
 }
 
+function renderAdFreePassSection() {
+  const ad = getAdFreeStatus(state.profile);
+  let planHeadline = 'Standard Plan';
+  let statusClass = 'muted-text';
+  let planDesc = 'Watch a quick rewarded ad to unlock 1 hour ad-free, or use Pro / Lifetime access from your admin.';
+
+  if (ad.isLifetime) {
+    planHeadline = 'Lifetime Access · No Ads';
+    statusClass = 'status-text-good';
+    planDesc = 'Permanent ad-free access is active on your account.';
+  } else if (ad.isPro) {
+    planHeadline = 'Pro Access · No Ads';
+    statusClass = 'status-text-good';
+    planDesc = ad.expiresAt
+      ? `Ad-free Pro access is active until ${formatDatePretty(String(ad.expiresAt).slice(0, 10))}.`
+      : 'Unlimited ad-free Pro access is active on your account.';
+  } else if (ad.rewardMinutesLeft > 0) {
+    planHeadline = `Ad-Free Active · ${ad.rewardMinutesLeft} min left`;
+    statusClass = 'status-text-good';
+    planDesc = 'Your 1-hour rewarded ad-free session is currently active.';
+  } else if (ad.nativeBridgeAvailable) {
+    planHeadline = 'Standard Plan · Watch Ad for 1h Ad-Free';
+    statusClass = 'status-text-accent';
+    planDesc = ad.isReady
+      ? 'Rewarded ad is ready. Watch one short ad for 1 hour completely ad-free.'
+      : 'Tap below to watch a short rewarded ad for 1 hour ad-free (loading ad in background if needed).';
+  }
+
+  return `
+    <section id="ad-free-pass-section" class="card stack-sm" aria-label="Ad-Free Pass and Plan">
+      <div class="row-between">
+        <div class="stack-xs">
+          <p class="kicker">App Plan &amp; Ad-Free Pass</p>
+          <h3>${escapeHtml(planHeadline)}</h3>
+          <p class="text-sm ${statusClass}">${escapeHtml(planDesc)}</p>
+        </div>
+        ${
+          !ad.hasPaidAccess && ad.nativeBridgeAvailable
+            ? `
+              <div class="row-actions">
+                <button
+                  type="button"
+                  id="watch-rewarded-ad-btn"
+                  class="btn ${ad.rewardMinutesLeft > 0 ? 'btn-secondary' : 'btn-primary'}"
+                >
+                  ${ad.rewardMinutesLeft > 0 ? 'Extend +1 Hour Ad-Free' : 'Watch Ad: 1 Hour Ad-Free'}
+                </button>
+              </div>
+            `
+            : ''
+        }
+      </div>
+    </section>
+  `;
+}
+
 function renderSettingsTab() {
   const p = state.profile;
   const s = state.settings;
@@ -1731,6 +1834,7 @@ function renderSettingsTab() {
       ${
         sub === 'profile'
           ? `
+        ${renderAdFreePassSection()}
         <div class="dashboard-grid">
           <form id="profile-form" class="card stack-md">
             <div class="row-between">
@@ -2395,6 +2499,14 @@ function attachGlobalListeners() {
       return;
     }
 
+    if (target.id === 'watch-rewarded-ad-btn') {
+      const launched = triggerRewardedAd();
+      if (!launched) {
+        showToast('Rewarded ads are available inside the Android APK.', 'info');
+      }
+      return;
+    }
+
     if (target.id === 'dismiss-alarm-btn') {
       stopAlarmChime();
       state.activeAlarmAlert = null;
@@ -2955,8 +3067,47 @@ async function bootstrap() {
   window.addEventListener('online', async () => {
     await refreshQueueMetrics();
     await flushSyncQueue();
+    if (state.user?.mode === 'supabase') {
+      await sendPresenceHeartbeat(true);
+      await refreshEntitlementState();
+      render();
+    }
   });
   window.addEventListener('offline', () => refreshQueueMetrics());
+  window.addEventListener('focus', async () => {
+    if (state.user?.mode === 'supabase' && navigator.onLine) {
+      await sendPresenceHeartbeat(true);
+      await refreshEntitlementState();
+      render();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!state.user || state.user.mode !== 'supabase' || !navigator.onLine) return;
+    if (document.visibilityState === 'hidden') {
+      sendPresenceHeartbeat(false);
+    } else if (document.visibilityState === 'visible') {
+      sendPresenceHeartbeat(true);
+      refreshEntitlementState().then(() => render());
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    if (state.user?.mode === 'supabase' && navigator.onLine) {
+      sendPresenceHeartbeat(false);
+    }
+  });
+  initAdsListener((result) => {
+    if (result === 'rewarded') {
+      showToast('1 hour ad-free unlocked!', 'success');
+    } else if (result === 'not_ready') {
+      refreshNativeAd();
+      showToast('Ad is still loading. Please try again in a few seconds.', 'info');
+    } else if (result === 'failed') {
+      showToast('Could not display ad right now. Try again shortly.', 'error');
+    }
+    if (state.activeTab === 'settings') {
+      render();
+    }
+  });
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     state.deferredInstallPrompt = e;

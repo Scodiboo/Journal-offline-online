@@ -295,7 +295,12 @@ export async function flushSyncQueue(force = false) {
             cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
           } else if (item.table === 'profiles') {
             cleanPayload.id = sessionUser.id;
-            cleanPayload.is_online = false;
+            delete cleanPayload.is_online;
+            delete cleanPayload.last_seen_at;
+            delete cleanPayload.access_tier;
+            delete cleanPayload.access_granted_at;
+            delete cleanPayload.access_expires_at;
+            delete cleanPayload.granted_by;
             cleanPayload.start_date = emptyToNull(cleanPayload.start_date);
           }
 
@@ -410,6 +415,29 @@ export async function pullRemoteState(userId) {
     await refreshQueueMetrics();
   } catch (err) {
     emitSyncState({ mode: navigator.onLine ? 'error' : 'offline', lastError: err.message || 'Pull sync failed.' });
+  }
+}
+
+export async function sendPresenceHeartbeat(isOnline = true) {
+  if (!supabase || !navigator.onLine) return false;
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (!data?.session?.user) return false;
+    const { error } = await supabase.rpc('heartbeat_presence', { p_is_online: Boolean(isOnline) });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchMyEntitlement() {
+  if (!supabase || !navigator.onLine) return null;
+  try {
+    const { data, error } = await supabase.rpc('get_my_entitlement');
+    if (error || !Array.isArray(data) || !data[0]) return null;
+    return data[0];
+  } catch {
+    return null;
   }
 }
 

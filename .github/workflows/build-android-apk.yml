@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APKs
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-apk:
-    name: Build OJT Digital Journal APK
+    name: Build Student & Admin APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -37,18 +37,26 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK with Gradle
+      - name: Build Student & Admin Debug APKs with Gradle
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleStudentDebug assembleAdminDebug --no-daemon
 
-      - name: Prepare APK artifact
+      - name: Prepare APK artifacts
         run: |
           mkdir -p apk-output
-          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/OJT-Digital-Journal.apk
+          cp android/app/build/outputs/apk/student/debug/app-student-debug.apk apk-output/OJT-Digital-Journal.apk
+          cp android/app/build/outputs/apk/admin/debug/app-admin-debug.apk apk-output/OJT-Journal-Admin.apk
 
-      - name: Upload APK for Download
+      - name: Upload Student APK
         uses: actions/upload-artifact@v4
         with:
           name: OJT-Digital-Journal-APK
           path: apk-output/OJT-Digital-Journal.apk
+          retention-days: 30
+
+      - name: Upload Admin APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OJT-Journal-Admin-APK
+          path: apk-output/OJT-Journal-Admin.apk
           retention-days: 30

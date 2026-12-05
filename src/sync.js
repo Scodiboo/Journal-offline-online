@@ -81,17 +81,66 @@ export function isCloudConfigured() {
 }
 
 /**
+ * Removes any orphaned queue items that don't belong to the active user.
+ */
+export async function pruneSyncQueue(activeUserId = null) {
+  const queue = await dbGetAll('sync_queue');
+  for (const item of queue) {
+    const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
+    if (!activeUserId || (owner && owner !== activeUserId)) {
+      await dbDelete('sync_queue', item.id);
+    }
+  }
+}
+
+/**
+ * Clears the entire sync queue (useful for resolving stuck items).
+ */
+export async function clearSyncQueue() {
+  const queue = await dbGetAll('sync_queue');
+  for (const item of queue) {
+    await dbDelete('sync_queue', item.id);
+  }
+  await refreshQueueMetrics();
+}
+
+/**
  * Updates pending count and sync status indicator.
  */
 export async function refreshQueueMetrics() {
-  const queue = await dbGetAll('sync_queue');
-  const pendingCount = queue.length;
   const lastSyncedAt = await kvGet('last_synced_at', null);
+
+  if (!supabase || !isCloudConfigured()) {
+    emitSyncState({
+      mode: navigator.onLine ? 'local' : 'offline',
+      pendingCount: 0,
+      lastSyncedAt,
+      lastError: ''
+    });
+    return 0;
+  }
+
+  let sessionUserId = null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    sessionUserId = data?.session?.user?.id || null;
+  } catch {
+    sessionUserId = null;
+  }
+
+  const queue = await dbGetAll('sync_queue');
+  const activeItems = sessionUserId
+    ? queue.filter((item) => {
+        const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
+        return !owner || owner === sessionUserId;
+      })
+    : [];
+  const pendingCount = activeItems.length;
 
   if (!navigator.onLine) {
     emitSyncState({ mode: 'offline', pendingCount, lastSyncedAt });
-  } else if (!supabase) {
-    emitSyncState({ mode: 'local', pendingCount, lastSyncedAt });
+  } else if (!sessionUserId) {
+    emitSyncState({ mode: 'local', pendingCount: 0, lastSyncedAt, lastError: '' });
   } else if (isFlushing) {
     emitSyncState({ mode: 'syncing', pendingCount, lastSyncedAt });
   } else {
@@ -104,8 +153,18 @@ export async function refreshQueueMetrics() {
  * Enqueues a mutation into the offline sync queue and triggers immediate sync if online.
  */
 export async function enqueueSync(table, op, recordId, payload) {
+  if (!isCloudConfigured() || !supabase) {
+    await refreshQueueMetrics();
+    return;
+  }
+  const activeUser = await kvGet('active_session_user', null);
+  if (activeUser?.mode !== 'supabase') {
+    await refreshQueueMetrics();
+    return;
+  }
   const queueItem = {
     id: `${table}:${recordId}`,
+    owner_id: activeUser.id,
     table,
     op, // 'upsert' | 'delete'
     record_id: recordId,
@@ -150,7 +209,7 @@ async function uploadProofIfNeeded(entry, userId) {
 /**
  * Flushes queued offline mutations to Supabase using last-write-wins (`updated_at`).
  */
-export async function flushSyncQueue() {
+export async function flushSyncQueue(force = false) {
   if (isFlushing || !navigator.onLine || !supabase) {
     await refreshQueueMetrics();
     return { synced: 0, failed: 0 };
@@ -163,6 +222,7 @@ export async function flushSyncQueue() {
     return { synced: 0, failed: 0 };
   }
 
+  await pruneSyncQueue(sessionUser.id);
   isFlushing = true;
   emitSyncState({ mode: 'syncing', lastError: '' });
 
@@ -174,7 +234,7 @@ export async function flushSyncQueue() {
   );
 
   for (const item of queue) {
-    if (item.next_retry_at && item.next_retry_at > now) {
+    if (!force && item.next_retry_at && item.next_retry_at > now) {
       continue;
     }
     try {
@@ -316,6 +376,32 @@ export async function fetchCommunityDirectory(localOwnProfile) {
   } catch {
     const merged = mergeOwnProfileIntoList(cached.students || [], localOwnProfile);
     return { students: merged, updatedAt: cached.updatedAt, fromCache: true };
+  }
+}
+
+/**
+ * Fetches shared classmate journal entries (is_shared = true) and caches offline.
+ */
+export async function fetchSharedJournals() {
+  const cached = await kvGet('shared_journals_cache', { entries: [], updatedAt: null });
+  if (!supabase || !navigator.onLine) {
+    return { entries: cached.entries || [], updatedAt: cached.updatedAt, fromCache: true };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('journal_entries')
+      .select('id, user_id, entry_date, time_in, time_out, break_minutes, hours_worked, attendance_type, learnings, tasks, mood, supervisor_remarks, is_shared, created_at, updated_at')
+      .eq('is_shared', true)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false })
+      .limit(30);
+    if (error) throw error;
+    const list = Array.isArray(data) ? data : [];
+    const updatedAt = new Date().toISOString();
+    await kvSet('shared_journals_cache', { entries: list, updatedAt });
+    return { entries: list, updatedAt, fromCache: false };
+  } catch {
+    return { entries: cached.entries || [], updatedAt: cached.updatedAt, fromCache: true };
   }
 }
 

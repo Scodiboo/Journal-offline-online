@@ -819,6 +819,83 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
 
 @media (min-width: 640px) {
   .filter-bar { grid-template-columns: 1.4fr 1fr 1fr; }
+  .filter-bar-2 { grid-template-columns: 1.6fr 1fr; }
+}
+
+.notepad-textarea {
+  min-height: 240px;
+  padding: 14px 16px;
+  line-height: 1.7;
+  font-size: 14.5px;
+  background-color: var(--bg);
+  background-image: linear-gradient(transparent 95%, color-mix(in srgb, var(--border-subtle) 65%, transparent) 96%);
+  background-size: 100% 1.7em;
+  background-attachment: local;
+}
+
+.journal-feed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.journal-feed-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.journal-excerpt {
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.journal-reader-body {
+  font-size: 14px;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+
+.journal-inline {
+  white-space: pre-wrap;
+}
+
+.badge-inline {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cal-time-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.cal-time-tile {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .entries-feed {

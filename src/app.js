@@ -42,9 +42,11 @@ import {
   todayISO
 } from './quota.js';
 import {
+  clearSyncQueue,
   enqueueSync,
   exportLocalBackup,
   fetchCommunityDirectory,
+  fetchSharedJournals,
   flushSyncQueue,
   formatPresenceStatus,
   getSupabase,
@@ -94,6 +96,7 @@ const state = {
   contacts: [],
   connections: [],
   community: { students: [], updatedAt: null, fromCache: false },
+  sharedJournals: { entries: [], updatedAt: null, fromCache: false },
   activeTab: 'dashboard', // 'dashboard' | 'log' | 'calendar' | 'students' | 'settings'
   settingsSubTab: 'profile', // 'profile' | 'schedule' | 'reports' | 'extras' | 'cloud'
   theme: 'light',
@@ -104,12 +107,10 @@ const state = {
   timer: null, // { startedAtMs, date, timeIn, breakMinutes }
   timerInterval: null,
   editingEntryId: null,
+  viewingEntry: null, // { entry, authorName, authorUsername, isOwn }
   draftForm: null,
-  draftTasks: [],
-  draftSkills: [],
-  draftTools: [],
   draftPhotoDataUrl: '',
-  logFilters: { q: '', attendance: 'ALL', skill: 'ALL' },
+  logFilters: { q: '', attendance: 'ALL' },
   calendarMonth: todayISO().slice(0, 7), // YYYY-MM
   selectedCalendarDate: null,
   communityFilters: { q: '', company: 'ALL', school: 'ALL', classmatesOnly: false, followingOnly: false, showLeaderboard: false },
@@ -158,6 +159,48 @@ function formatDatePretty(iso) {
   if (!y || !m || !d) return iso;
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+}
+
+function formatCreatedDateTime(iso) {
+  if (!iso) return 'Unknown time';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
+function formatTimeDisplay(hhmm) {
+  if (!hhmm || !/^\d{2}:\d{2}$/.test(hhmm)) return '—';
+  const [h, m] = hhmm.split(':').map(Number);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  const hr12 = h % 12 || 12;
+  return `${hr12}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+function getEntryJournalText(entry) {
+  if (!entry) return '';
+  const parts = [];
+  if (entry.learnings && String(entry.learnings).trim()) {
+    parts.push(String(entry.learnings).trim());
+  }
+  if (Array.isArray(entry.tasks) && entry.tasks.length) {
+    parts.push(entry.tasks.map((t) => `• ${t}`).join('\n'));
+  }
+  if (entry.problems && String(entry.problems).trim()) {
+    parts.push(`Problems: ${String(entry.problems).trim()}`);
+  }
+  if (entry.solutions && String(entry.solutions).trim()) {
+    parts.push(`Solutions: ${String(entry.solutions).trim()}`);
+  }
+  if (entry.plans_tomorrow && String(entry.plans_tomorrow).trim()) {
+    parts.push(`Plans: ${String(entry.plans_tomorrow).trim()}`);
+  }
+  return parts.join('\n\n').trim();
 }
 
 function formatDurationHMS(ms) {
@@ -264,7 +307,7 @@ async function loadUserWorkspace(userId) {
 
   // If online with Supabase, pull latest and flush queue
   if (getSupabase() && navigator.onLine && state.user?.mode === 'supabase') {
-    await flushSyncQueue();
+    await flushSyncQueue(true);
     await pullRemoteState(userId);
     // Re-read after merge
     const [p2, s2, e2, t2, c2, cn2] = await Promise.all([
@@ -292,6 +335,8 @@ async function loadUserWorkspace(userId) {
   }
 
   await syncProfileSummaryMetrics(false);
+  await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
+  await refreshQueueMetrics();
   startLiveClockIntervalIfNeeded();
   startReminderWatcher();
 }
@@ -962,6 +1007,27 @@ function renderDashboard() {
   const timerRunning = Boolean(state.timer);
   const elapsedText = timerRunning ? formatDurationHMS(Date.now() - state.timer.startedAtMs) : '00:00:00';
 
+  const myRecentEntries = state.entries
+    .slice()
+    .sort((a, b) => (a.created_at || a.entry_date) < (b.created_at || b.entry_date) ? 1 : -1)
+    .slice(0, 6);
+
+  const studentById = new Map((state.community.students || []).map((s) => [s.id, s]));
+  const sharedMap = new Map();
+  for (const se of state.sharedJournals.entries || []) {
+    sharedMap.set(se.id, se);
+  }
+  for (const own of state.entries) {
+    if (own.is_shared && !own.deleted_at) {
+      sharedMap.set(own.id, own);
+    } else if (!own.is_shared) {
+      sharedMap.delete(own.id);
+    }
+  }
+  const sharedFeed = Array.from(sharedMap.values())
+    .sort((a, b) => (a.created_at || a.entry_date) < (b.created_at || b.entry_date) ? 1 : -1)
+    .slice(0, 12);
+
   return `
     <div class="page-stack">
       ${reminderBanner}
@@ -983,9 +1049,10 @@ function renderDashboard() {
           <div class="clock-actions">
             ${
               timerRunning
-                ? `<button type="button" class="btn btn-primary" id="clock-out-btn">Clock Out &amp; Fill Log</button>
+                ? `<button type="button" class="btn btn-primary" id="clock-out-btn">Clock Out &amp; Fill Journal</button>
                    <button type="button" class="btn btn-ghost" id="clock-cancel-btn">Discard</button>`
-                : `<button type="button" class="btn btn-primary" id="clock-in-btn">Clock In Now</button>`
+                : `<button type="button" class="btn btn-primary" id="clock-in-btn">Clock In Now</button>
+                   <button type="button" class="btn btn-secondary" data-jump-log-today="1">+ Write Journal</button>`
             }
           </div>
         </div>
@@ -1074,6 +1141,112 @@ function renderDashboard() {
         </div>
       </section>
 
+      <!-- My Recent Journals & Shared Classmate Journals -->
+      <section class="dashboard-grid">
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <p class="kicker">Personal logbook</p>
+              <h3>My Journal Entries (${state.entries.length})</h3>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-jump-log-today="1">+ Write Journal</button>
+          </div>
+          ${
+            myRecentEntries.length === 0
+              ? `<div class="empty-state">
+                   <strong>No journal entries yet</strong>
+                   <p class="muted-text text-sm">Write your first OJT experience to track your hours and reflections.</p>
+                 </div>`
+              : `<div class="journal-feed-list">
+                   ${myRecentEntries
+                     .map((e) => {
+                       const body = getEntryJournalText(e);
+                       return `
+                         <article class="journal-feed-card">
+                           <div class="row-between">
+                             <div>
+                               <strong>${formatDatePretty(e.entry_date)}</strong>
+                               <div class="meta-line tabular">
+                                 <span>${escapeHtml(e.attendance_type)}</span>
+                                 <span aria-hidden="true">·</span>
+                                 <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
+                                 ${e.is_shared ? `<span aria-hidden="true">·</span><span class="badge-inline">Shared</span>` : ''}
+                               </div>
+                               <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
+                             </div>
+                             <div class="row-actions">
+                               <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
+                               <button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
+                               <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>
+                             </div>
+                           </div>
+                           <p class="journal-excerpt">${body ? escapeHtml(body) : '<span class="muted-text">No written notes for this day.</span>'}</p>
+                         </article>
+                       `;
+                     })
+                     .join('')}
+                 </div>`
+          }
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <p class="kicker">Classmate reflections</p>
+              <h3>Shared Journals (${sharedFeed.length})</h3>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-shared-journals-btn">Refresh</button>
+          </div>
+          ${
+            sharedFeed.length === 0
+              ? `<div class="empty-state">
+                   <strong>No shared journals yet</strong>
+                   <p class="muted-text text-sm">Turn on "Share on classmates' dashboards" when saving an entry to reflect it on other students' dashboards.</p>
+                 </div>`
+              : `<div class="journal-feed-list">
+                   ${sharedFeed
+                     .map((e) => {
+                       const isOwn = e.user_id === state.user?.id;
+                       const author = isOwn ? state.profile : studentById.get(e.user_id);
+                       const authorName = author?.display_name || author?.username || 'OJT Student';
+                       const authorUser = author?.username ? `@${author.username}` : '';
+                       const body = getEntryJournalText(e);
+                       return `
+                         <article class="journal-feed-card">
+                           <div class="row-between">
+                             <div class="row-gap">
+                               ${buildAvatarHtml(author || { avatar_type: 'emoji', avatar_value: '🎓', display_name: authorName }, 'avatar-md')}
+                               <div>
+                                 <strong>${escapeHtml(authorName)}</strong>
+                                 ${authorUser ? `<span class="muted-text text-xs">${escapeHtml(authorUser)}</span>` : ''}
+                                 <div class="meta-line tabular">
+                                   <span>${formatDatePretty(e.entry_date)}</span>
+                                   <span aria-hidden="true">·</span>
+                                   <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
+                                 </div>
+                                 <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
+                               </div>
+                             </div>
+                             <div class="row-actions">
+                               <button type="button" class="btn btn-ghost btn-sm" data-view-shared-entry="${escapeHtml(e.id)}">View</button>
+                               ${
+                                 isOwn
+                                   ? `<button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
+                                      <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>`
+                                   : ''
+                               }
+                             </div>
+                           </div>
+                           <p class="journal-excerpt">${body ? escapeHtml(body) : '<span class="muted-text">No written notes.</span>'}</p>
+                         </article>
+                       `;
+                     })
+                     .join('')}
+                 </div>`
+          }
+        </div>
+      </section>
+
       <!-- Charts -->
       <section class="dashboard-grid">
         <div class="card">
@@ -1141,10 +1314,7 @@ function captureEntryFormDraft() {
     time_in: String(fd.get('time_in') || ''),
     time_out: String(fd.get('time_out') || ''),
     break_minutes: Number(fd.get('break_minutes') ?? 60),
-    problems: String(fd.get('problems') || ''),
-    solutions: String(fd.get('solutions') || ''),
     learnings: String(fd.get('learnings') || ''),
-    plans_tomorrow: String(fd.get('plans_tomorrow') || ''),
     mood: String(fd.get('mood') || '😊'),
     energy: Number(fd.get('energy') || 3),
     supervisor_remarks: String(fd.get('supervisor_remarks') || ''),
@@ -1156,15 +1326,9 @@ function startNewOrEditEntry(entry = null, presetDate = null) {
   state.draftForm = null;
   if (entry) {
     state.editingEntryId = entry.id;
-    state.draftTasks = [...(entry.tasks || [])];
-    state.draftSkills = [...(entry.skills || [])];
-    state.draftTools = [...(entry.tools || [])];
     state.draftPhotoDataUrl = entry.photo_data_url || '';
   } else {
     state.editingEntryId = null;
-    state.draftTasks = [];
-    state.draftSkills = [];
-    state.draftTools = [];
     state.draftPhotoDataUrl = '';
   }
   state.presetEntryDate = presetDate || (entry ? entry.entry_date : todayISO());
@@ -1183,37 +1347,23 @@ function renderLogTab() {
   const formTimeOut = df?.time_out || state.presetTimeOut || editing?.time_out || s.time_out || '17:00';
   const formBreak = df?.break_minutes ?? state.presetBreak ?? editing?.break_minutes ?? s.lunch_minutes ?? 60;
   const formAttendance = df?.attendance_type || editing?.attendance_type || 'Present';
-  const formProblems = df ? df.problems : (editing?.problems || '');
-  const formSolutions = df ? df.solutions : (editing?.solutions || '');
-  const formLearnings = df ? df.learnings : (editing?.learnings || '');
-  const formPlans = df ? df.plans_tomorrow : (editing?.plans_tomorrow || '');
+  const formJournal = df ? df.learnings : getEntryJournalText(editing);
   const formMood = df ? df.mood : (editing?.mood || '😊');
   const formEnergy = df ? df.energy : (editing?.energy || 3);
   const formRemarks = df ? df.supervisor_remarks : (editing?.supervisor_remarks || '');
   const formShared = df ? df.is_shared : Boolean(editing?.is_shared);
   const preview = computeHoursBreakdown(formTimeIn, formTimeOut, formBreak, scheduledDaily, formAttendance);
 
-  // Collect previously used skills for quick tap
-  const knownSkills = Array.from(
-    new Set(state.entries.flatMap((e) => e.skills || []))
-  ).slice(0, 12);
-
   // Filter past entries
   const q = state.logFilters.q.trim().toLowerCase();
   const filtered = state.entries
     .filter((e) => {
       if (state.logFilters.attendance !== 'ALL' && e.attendance_type !== state.logFilters.attendance) return false;
-      if (state.logFilters.skill !== 'ALL' && !(e.skills || []).includes(state.logFilters.skill)) return false;
       if (!q) return true;
       const hay = [
         e.entry_date,
         e.attendance_type,
-        ...(e.tasks || []),
-        ...(e.skills || []),
-        ...(e.tools || []),
-        e.problems,
-        e.solutions,
-        e.learnings,
+        getEntryJournalText(e),
         e.supervisor_remarks
       ]
         .join(' ')
@@ -1224,12 +1374,12 @@ function renderLogTab() {
 
   return `
     <div class="log-layout">
-      <!-- Entry Form -->
+      <!-- Notepad Journal Entry Form -->
       <section class="card">
         <div class="row-between">
           <div>
-            <p class="kicker">${editing ? 'Editing entry' : 'Daily log'}</p>
-            <h2>${editing ? `Update ${formatDatePretty(editing.entry_date)}` : 'New Daily Entry'}</h2>
+            <p class="kicker">${editing ? 'Editing journal' : 'Daily journal'}</p>
+            <h2>${editing ? `Update ${formatDatePretty(editing.entry_date)}` : 'New Journal Entry'}</h2>
           </div>
           ${editing ? `<button type="button" class="btn btn-ghost btn-sm" id="cancel-edit-entry-btn">Cancel Edit</button>` : ''}
         </div>
@@ -1277,99 +1427,15 @@ function renderLogTab() {
             }
           </div>
 
-          <!-- Bullet-style tasks -->
           <div class="field">
-            <label for="task-input">What I did today (tasks)</label>
-            <div class="inline-add-row">
-              <input id="task-input" type="text" placeholder="Add a completed task and press Enter" />
-              <button type="button" class="btn btn-secondary" id="add-task-btn">Add</button>
-            </div>
-            <ul id="draft-task-list" class="task-bullets">
-              ${
-                state.draftTasks.length === 0
-                  ? `<li class="muted-text text-sm">No tasks added yet.</li>`
-                  : state.draftTasks
-                      .map(
-                        (t, idx) => `
-                    <li>
-                      <span>${escapeHtml(t)}</span>
-                      <button type="button" class="chip-x" data-remove-task="${idx}" aria-label="Remove task">×</button>
-                    </li>
-                  `
-                      )
-                      .join('')
-              }
-            </ul>
-          </div>
-
-          <!-- Skills tag chips -->
-          <div class="field">
-            <label for="skill-input">Skills used or learned</label>
-            <div class="inline-add-row">
-              <input id="skill-input" type="text" placeholder="e.g. SQL, Figma, Troubleshooting" />
-              <button type="button" class="btn btn-secondary" id="add-skill-btn">Add</button>
-            </div>
-            ${
-              knownSkills.length
-                ? `<div class="quick-picks">
-                     <span class="muted-text text-xs">Quick add:</span>
-                     ${knownSkills
-                       .filter((sk) => !state.draftSkills.includes(sk))
-                       .slice(0, 6)
-                       .map((sk) => `<button type="button" class="quick-chip" data-quick-skill="${escapeHtml(sk)}">+ ${escapeHtml(sk)}</button>`)
-                       .join('')}
-                   </div>`
-                : ''
-            }
-            <div id="draft-skill-list" class="chip-list">
-              ${state.draftSkills
-                .map(
-                  (sk, idx) => `
-                <span class="chip">${escapeHtml(sk)} <button type="button" class="chip-x" data-remove-skill="${idx}" aria-label="Remove skill">×</button></span>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <!-- Tools / Software -->
-          <div class="field">
-            <label for="tool-input">Tools / software used</label>
-            <div class="inline-add-row">
-              <input id="tool-input" type="text" placeholder="e.g. VS Code, Excel, Postman" />
-              <button type="button" class="btn btn-secondary" id="add-tool-btn">Add</button>
-            </div>
-            <div id="draft-tool-list" class="chip-list">
-              ${state.draftTools
-                .map(
-                  (tl, idx) => `
-                <span class="chip">${escapeHtml(tl)} <button type="button" class="chip-x" data-remove-tool="${idx}" aria-label="Remove tool">×</button></span>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label for="entry-problems">Problems encountered</label>
-              <textarea id="entry-problems" name="problems" rows="2" placeholder="Any blockers or bugs?">${escapeHtml(formProblems)}</textarea>
-            </div>
-            <div class="field">
-              <label for="entry-solutions">How I solved them</label>
-              <textarea id="entry-solutions" name="solutions" rows="2" placeholder="Steps or fix applied">${escapeHtml(formSolutions)}</textarea>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label for="entry-learnings">Learnings &amp; reflections</label>
-              <textarea id="entry-learnings" name="learnings" rows="2" placeholder="Key takeaway from today">${escapeHtml(formLearnings)}</textarea>
-            </div>
-            <div class="field">
-              <label for="entry-plans">Plans for tomorrow</label>
-              <textarea id="entry-plans" name="plans_tomorrow" rows="2" placeholder="Next task to focus on">${escapeHtml(formPlans)}</textarea>
-            </div>
+            <label for="entry-journal">My Journal (Experience, Tasks &amp; Learnings)</label>
+            <textarea
+              id="entry-journal"
+              name="learnings"
+              class="notepad-textarea"
+              rows="12"
+              placeholder="Write freely about your OJT day — what you did, tools you used, challenges, and what you learned..."
+            >${escapeHtml(formJournal)}</textarea>
           </div>
 
           <div class="grid-2">
@@ -1415,10 +1481,10 @@ function renderLogTab() {
 
           <label class="check-row">
             <input type="checkbox" name="is_shared" ${formShared ? 'checked' : ''} />
-            <span>Allow peers to view this entry text (private by default)</span>
+            <span>Share this journal on classmates' dashboards (private by default)</span>
           </label>
 
-          <button type="submit" class="btn btn-primary btn-full">${editing ? 'Save Entry Changes' : 'Save Daily Entry'}</button>
+          <button type="submit" class="btn btn-primary btn-full">${editing ? 'Save Journal Changes' : 'Save Journal Entry'}</button>
         </form>
       </section>
 
@@ -1428,22 +1494,16 @@ function renderLogTab() {
           <div class="row-between">
             <div>
               <p class="kicker">History</p>
-              <h2>Entries (${state.entries.length})</h2>
+              <h2>Saved Journals (${state.entries.length})</h2>
             </div>
           </div>
 
-          <div class="filter-bar">
-            <input id="log-search" type="search" value="${escapeHtml(state.logFilters.q)}" placeholder="Search tasks, skills, notes..." aria-label="Search entries" />
+          <div class="filter-bar filter-bar-2">
+            <input id="log-search" type="search" value="${escapeHtml(state.logFilters.q)}" placeholder="Search journal text or date..." aria-label="Search entries" />
             <select id="log-filter-attendance" aria-label="Filter by attendance">
               <option value="ALL">All Attendance</option>
               ${['Present', 'Late', 'Remote', 'Half-day', 'Absent', 'Holiday']
                 .map((t) => `<option value="${t}" ${state.logFilters.attendance === t ? 'selected' : ''}>${t}</option>`)
-                .join('')}
-            </select>
-            <select id="log-filter-skill" aria-label="Filter by skill">
-              <option value="ALL">All Skills</option>
-              ${knownSkills
-                .map((sk) => `<option value="${escapeHtml(sk)}" ${state.logFilters.skill === sk ? 'selected' : ''}>${escapeHtml(sk)}</option>`)
                 .join('')}
             </select>
           </div>
@@ -1453,12 +1513,13 @@ function renderLogTab() {
           ${
             filtered.length === 0
               ? `<div class="empty-state">
-                   <strong>No matching entries</strong>
-                   <p class="muted-text text-sm">Fill out the form to record your first OJT day or adjust your search filter.</p>
+                   <strong>No matching journal entries</strong>
+                   <p class="muted-text text-sm">Write your first OJT journal on the notepad or adjust your search filter.</p>
                  </div>`
               : filtered
-                  .map(
-                    (e) => `
+                  .map((e) => {
+                    const body = getEntryJournalText(e);
+                    return `
                   <article class="entry-item">
                     <div class="row-between">
                       <div>
@@ -1466,43 +1527,28 @@ function renderLogTab() {
                         <div class="meta-line tabular">
                           <span>${escapeHtml(e.attendance_type)}</span>
                           <span aria-hidden="true">·</span>
-                          <span>${e.hours_worked}h</span>
+                          <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
                           ${e.overtime_hours > 0 ? `<span aria-hidden="true">·</span><span>+${e.overtime_hours}h OT</span>` : ''}
                           ${e.undertime_hours > 0 ? `<span aria-hidden="true">·</span><span>-${e.undertime_hours}h UT</span>` : ''}
                           <span aria-hidden="true">·</span>
                           <span>${escapeHtml(e.mood || '😊')}</span>
+                          ${e.is_shared ? `<span aria-hidden="true">·</span><span class="badge-inline">Shared</span>` : ''}
                         </div>
+                        <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
                       </div>
                       <div class="row-actions">
+                        <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
                         <button type="button" class="btn btn-ghost btn-sm" data-edit-entry="${escapeHtml(e.id)}">Edit</button>
                         <button type="button" class="btn btn-ghost btn-sm danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>
                       </div>
                     </div>
 
-                    ${
-                      (e.tasks || []).length
-                        ? `<ul class="entry-tasks">
-                             ${e.tasks.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}
-                           </ul>`
-                        : ''
-                    }
-
-                    ${
-                      (e.skills || []).length || (e.tools || []).length
-                        ? `<div class="meta-line">
-                             ${(e.skills || []).length ? `<span>Skills: ${e.skills.map(escapeHtml).join(', ')}</span>` : ''}
-                             ${(e.skills || []).length && (e.tools || []).length ? `<span aria-hidden="true">·</span>` : ''}
-                             ${(e.tools || []).length ? `<span>Tools: ${e.tools.map(escapeHtml).join(', ')}</span>` : ''}
-                           </div>`
-                        : ''
-                    }
-
-                    ${e.learnings ? `<p class="entry-note"><strong>Learning:</strong> ${escapeHtml(e.learnings)}</p>` : ''}
+                    ${body ? `<p class="journal-excerpt">${escapeHtml(body)}</p>` : ''}
                     ${e.supervisor_remarks ? `<p class="entry-note muted-text"><strong>Supervisor:</strong> ${escapeHtml(e.supervisor_remarks)}</p>` : ''}
                     ${e.photo_data_url ? `<img src="${safeImageSrc(e.photo_data_url)}" alt="Proof for ${escapeHtml(e.entry_date)}" class="proof-thumb-sm" referrerpolicy="no-referrer" />` : ''}
                   </article>
-                `
-                  )
+                `;
+                  })
                   .join('')
           }
         </div>
@@ -1593,9 +1639,14 @@ function renderCalendarTab() {
  * 8. COMMUNITY DIRECTORY, PRESENCE & OPT-IN LEADERBOARD
  * ============================================================================ */
 
-async function loadCommunity() {
+async function loadCommunity(shouldRender = true) {
   state.community = await fetchCommunityDirectory(state.profile);
-  if (state.activeTab === 'students') render();
+  if (shouldRender && (state.activeTab === 'students' || state.activeTab === 'dashboard')) render();
+}
+
+async function loadSharedJournals(shouldRender = true) {
+  state.sharedJournals = await fetchSharedJournals();
+  if (shouldRender && state.activeTab === 'dashboard') render();
 }
 
 function renderStudentsTab() {
@@ -1741,26 +1792,30 @@ function generateWeeklySummaryData() {
   const stats = computeQuotaStats(state.entries, state.settings);
   const weeks = stats.weeklyHours.map((w) => w.weekStart).reverse();
   const selected = state.selectedWeekStart && weeks.includes(state.selectedWeekStart) ? state.selectedWeekStart : (weeks[0] || '');
-  if (!selected) return { weeks: [], selected: '', hours: 0, tasks: [], skills: [], count: 0 };
+  if (!selected) return { weeks: [], selected: '', hours: 0, journals: [], count: 0 };
 
-  const weekEntries = state.entries.filter((e) => {
-    const [y, m, d] = e.entry_date.split('-').map(Number);
-    const dt = new Date(Date.UTC(y, m - 1, d));
-    const day = dt.getUTCDay() || 7;
-    dt.setUTCDate(dt.getUTCDate() - day + 1);
-    return dt.toISOString().slice(0, 10) === selected;
-  });
+  const weekEntries = state.entries
+    .filter((e) => {
+      const [y, m, d] = e.entry_date.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      const day = dt.getUTCDay() || 7;
+      dt.setUTCDate(dt.getUTCDate() - day + 1);
+      return dt.toISOString().slice(0, 10) === selected;
+    })
+    .sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1));
 
   const hours = round2(weekEntries.reduce((acc, e) => acc + (Number(e.hours_worked) || 0), 0));
-  const tasks = weekEntries.flatMap((e) => (e.tasks || []).map((t) => `${e.entry_date}: ${t}`));
-  const skills = Array.from(new Set(weekEntries.flatMap((e) => e.skills || [])));
-  return { weeks, selected, hours, tasks, skills, count: weekEntries.length };
+  const journals = weekEntries.map((e) => ({
+    date: e.entry_date,
+    hours: e.hours_worked,
+    text: getEntryJournalText(e) || 'No written notes.'
+  }));
+  return { weeks, selected, hours, journals, count: weekEntries.length };
 }
 
 function renderReportsSection() {
   const stats = computeQuotaStats(state.entries, state.settings);
   const weekly = generateWeeklySummaryData();
-  const maxSkillCount = Math.max(1, ...stats.skillCounts.map((s) => s.count));
   const chronological = state.entries.slice().sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1));
 
   return `
@@ -1788,37 +1843,15 @@ function renderReportsSection() {
                    <span><strong>${weekly.hours} hrs</strong> rendered</span>
                    <span aria-hidden="true">·</span>
                    <span>${weekly.count} entries</span>
-                   <span aria-hidden="true">·</span>
-                   <span>Skills: ${weekly.skills.length ? weekly.skills.map(escapeHtml).join(', ') : 'None tagged'}</span>
                  </div>
-                 <ul class="entry-tasks">
-                   ${weekly.tasks.length ? weekly.tasks.map((t) => `<li>${escapeHtml(t)}</li>`).join('') : '<li class="muted-text">No tasks listed this week.</li>'}
-                 </ul>
+                 <div class="stack-xs">
+                   ${weekly.journals
+                     .map(
+                       (j) => `<div class="subcard text-sm"><strong>${formatDatePretty(j.date)} (${j.hours}h):</strong> <span class="journal-inline">${escapeHtml(j.text)}</span></div>`
+                     )
+                     .join('')}
+                 </div>
                  <button type="button" class="btn btn-secondary btn-sm" id="copy-weekly-summary-btn">Copy Summary Text</button>
-               </div>`
-        }
-      </div>
-
-      <!-- Skills Frequency Tracker -->
-      <div class="card">
-        <p class="kicker">Competency growth</p>
-        <h3>Skills Tracker</h3>
-        ${
-          stats.skillCounts.length === 0
-            ? `<p class="muted-text text-sm">Tag skills in your daily entries to track what you practice most.</p>`
-            : `<div class="skills-bars">
-                 ${stats.skillCounts
-                   .slice(0, 12)
-                   .map(
-                     (sk) => `
-                   <div class="skill-bar-row">
-                     <span class="skill-name">${escapeHtml(sk.name)}</span>
-                     <div class="skill-track"><div class="skill-fill" style="width:${(sk.count / maxSkillCount) * 100}%"></div></div>
-                     <span class="tabular text-xs muted-text">${sk.count}×</span>
-                   </div>
-                 `
-                   )
-                   .join('')}
                </div>`
         }
       </div>
@@ -1850,18 +1883,18 @@ function renderReportsSection() {
           </div>
           ${
             chronological.length === 0
-              ? `<p class="muted-text text-sm">Your compiled narrative report will appear here as you log daily entries.</p>`
+              ? `<p class="muted-text text-sm">Your compiled narrative report will appear here as you log daily journals.</p>`
               : chronological
-                  .map(
-                    (e) => `
+                  .map((e) => {
+                    const body = getEntryJournalText(e);
+                    return `
                   <div class="narrative-item">
-                    <strong>${formatDatePretty(e.entry_date)} — ${escapeHtml(e.attendance_type)} (${e.hours_worked} hrs)</strong>
-                    ${(e.tasks || []).length ? `<p>Tasks: ${e.tasks.map(escapeHtml).join('; ')}</p>` : ''}
-                    ${e.learnings ? `<p>Learnings: ${escapeHtml(e.learnings)}</p>` : ''}
+                    <strong>${formatDatePretty(e.entry_date)} — ${escapeHtml(e.attendance_type)} (${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)}, ${e.hours_worked} hrs)</strong>
+                    ${body ? `<p class="journal-reader-body">${escapeHtml(body)}</p>` : ''}
                     ${e.supervisor_remarks ? `<p>Supervisor Remarks: ${escapeHtml(e.supervisor_remarks)}</p>` : ''}
                   </div>
-                `
-                  )
+                `;
+                  })
                   .join('')
           }
         </div>
@@ -2183,7 +2216,8 @@ function renderSettingsTab() {
             </div>
             <div class="row-actions">
               <button type="submit" class="btn btn-primary">Save &amp; Connect</button>
-              <button type="button" class="btn btn-secondary" id="sync-now-btn">Sync Now (${sync.pendingCount} pending)</button>
+              <button type="button" class="btn btn-secondary" id="sync-now-btn">${sync.pendingCount > 0 ? `Sync Now (${sync.pendingCount} pending)` : 'Sync Now'}</button>
+              ${sync.pendingCount > 0 ? `<button type="button" class="btn btn-ghost" id="clear-sync-queue-btn">Clear Queue</button>` : ''}
             </div>
             ${sync.lastError ? `<p class="danger-text text-xs">${escapeHtml(sync.lastError)}</p>` : ''}
           </form>
@@ -2234,32 +2268,117 @@ function renderOverlays() {
     const dt = state.selectedCalendarDate;
     const entry = state.entries.find((e) => e.entry_date === dt);
     const hol = (state.settings?.holidays || []).find((h) => h.date === dt);
+    const journalText = getEntryJournalText(entry);
     html += `
       <div class="modal-backdrop" data-close-overlay="cal">
         <div class="bottom-sheet" role="dialog" aria-modal="true" aria-label="Day details">
           <div class="sheet-handle" aria-hidden="true"></div>
           <div class="row-between">
-            <h3>${formatDatePretty(dt)}</h3>
+            <div>
+              <p class="kicker">Calendar Day Details</p>
+              <h3>${formatDatePretty(dt)}</h3>
+            </div>
             <button type="button" class="btn btn-ghost btn-sm" data-close-overlay="cal">Close</button>
           </div>
           ${
             entry
-              ? `<div class="stack-sm">
+              ? `<div class="stack-md">
+                   <div class="cal-time-grid">
+                     <div class="cal-time-tile">
+                       <span class="kpi-label">Date</span>
+                       <strong class="tabular">${formatDatePretty(entry.entry_date)}</strong>
+                     </div>
+                     <div class="cal-time-tile">
+                       <span class="kpi-label">Time In</span>
+                       <strong class="tabular">${formatTimeDisplay(entry.time_in)}</strong>
+                     </div>
+                     <div class="cal-time-tile">
+                       <span class="kpi-label">Time Out</span>
+                       <strong class="tabular">${formatTimeDisplay(entry.time_out)}</strong>
+                     </div>
+                   </div>
+
                    <div class="meta-line tabular">
                      <span><strong>${escapeHtml(entry.attendance_type)}</strong></span>
                      <span aria-hidden="true">·</span>
-                     <span>${entry.hours_worked} hrs</span>
+                     <span>${entry.hours_worked} hrs worked</span>
+                     ${entry.break_minutes ? `<span aria-hidden="true">·</span><span>${entry.break_minutes}m break</span>` : ''}
                      <span aria-hidden="true">·</span>
-                     <span>${escapeHtml(entry.time_in || '')} – ${escapeHtml(entry.time_out || '')}</span>
+                     <span>${escapeHtml(entry.mood || '😊')}</span>
                    </div>
-                   ${(entry.tasks || []).length ? `<ul class="entry-tasks">${entry.tasks.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul>` : ''}
-                   ${entry.learnings ? `<p class="text-sm"><strong>Learnings:</strong> ${escapeHtml(entry.learnings)}</p>` : ''}
-                   <button type="button" class="btn btn-primary btn-full" data-edit-from-cal="${escapeHtml(entry.id)}">Edit Entry</button>
+
+                   <div class="muted-text text-xs">
+                     Created: ${escapeHtml(formatCreatedDateTime(entry.created_at))}
+                     ${entry.updated_at && entry.updated_at !== entry.created_at ? ` · Updated: ${escapeHtml(formatCreatedDateTime(entry.updated_at))}` : ''}
+                   </div>
+
+                   <div class="subcard stack-xs">
+                     <span class="kpi-label">What I did &amp; learned (My Journal)</span>
+                     <div class="journal-reader-body">${journalText ? escapeHtml(journalText) : '<span class="muted-text">No journal notes written for this day.</span>'}</div>
+                   </div>
+
+                   ${entry.supervisor_remarks ? `<p class="text-sm muted-text"><strong>Supervisor Remarks:</strong> ${escapeHtml(entry.supervisor_remarks)}</p>` : ''}
+                   ${entry.photo_data_url ? `<img src="${safeImageSrc(entry.photo_data_url)}" alt="Proof for ${escapeHtml(entry.entry_date)}" class="proof-thumb-sm" referrerpolicy="no-referrer" />` : ''}
+
+                   <div class="row-actions">
+                     <button type="button" class="btn btn-primary" data-edit-from-cal="${escapeHtml(entry.id)}">Edit Journal</button>
+                     <button type="button" class="btn btn-ghost danger-text" data-delete-entry="${escapeHtml(entry.id)}">Delete</button>
+                   </div>
                  </div>`
               : `<div class="stack-sm">
                    <p class="muted-text text-sm">${hol ? `Configured holiday: ${escapeHtml(hol.label || 'Non-working day')}` : 'No journal entry recorded for this day.'}</p>
-                   <button type="button" class="btn btn-primary btn-full" data-log-from-cal="${escapeHtml(dt)}">Log Entry for This Day</button>
+                   <button type="button" class="btn btn-primary btn-full" data-log-from-cal="${escapeHtml(dt)}">Write Journal for This Day</button>
                  </div>`
+          }
+        </div>
+      </div>
+    `;
+  } else if (state.viewingEntry) {
+    const v = state.viewingEntry;
+    const e = v.entry;
+    const journalText = getEntryJournalText(e);
+    html += `
+      <div class="modal-backdrop" data-close-overlay="view">
+        <div class="bottom-sheet" role="dialog" aria-modal="true" aria-label="View journal entry">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          <div class="row-between">
+            <div>
+              <p class="kicker">${escapeHtml(v.authorName)}${v.authorUsername ? ` (@${escapeHtml(v.authorUsername)})` : ''}</p>
+              <h3>${formatDatePretty(e.entry_date)}</h3>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-close-overlay="view">Close</button>
+          </div>
+          <div class="cal-time-grid">
+            <div class="cal-time-tile">
+              <span class="kpi-label">Attendance</span>
+              <strong>${escapeHtml(e.attendance_type)} (${e.hours_worked}h)</strong>
+            </div>
+            <div class="cal-time-tile">
+              <span class="kpi-label">Time In</span>
+              <strong class="tabular">${formatTimeDisplay(e.time_in)}</strong>
+            </div>
+            <div class="cal-time-tile">
+              <span class="kpi-label">Time Out</span>
+              <strong class="tabular">${formatTimeDisplay(e.time_out)}</strong>
+            </div>
+          </div>
+          <div class="muted-text text-xs">
+            Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}
+            ${e.updated_at && e.updated_at !== e.created_at ? ` · Updated: ${escapeHtml(formatCreatedDateTime(e.updated_at))}` : ''}
+          </div>
+          <div class="subcard stack-xs">
+            <span class="kpi-label">Journal Entry</span>
+            <div class="journal-reader-body">${journalText ? escapeHtml(journalText) : '<span class="muted-text">No written notes.</span>'}</div>
+          </div>
+          ${e.supervisor_remarks ? `<p class="text-sm muted-text"><strong>Supervisor Remarks:</strong> ${escapeHtml(e.supervisor_remarks)}</p>` : ''}
+          ${e.photo_data_url ? `<img src="${safeImageSrc(e.photo_data_url)}" alt="Proof" class="proof-thumb-sm" referrerpolicy="no-referrer" />` : ''}
+          ${
+            v.isOwn
+              ? `<div class="row-actions">
+                   <button type="button" class="btn btn-primary" data-edit-entry="${escapeHtml(e.id)}">Edit Journal</button>
+                   <button type="button" class="btn btn-ghost danger-text" data-delete-entry="${escapeHtml(e.id)}">Delete</button>
+                 </div>`
+              : ''
           }
         </div>
       </div>
@@ -2407,7 +2526,8 @@ function renderSyncStatusPill(sync) {
     label = 'Retry queued';
     cls = 'sync-offline';
   }
-  const pending = sync.pendingCount > 0 ? ` · ${sync.pendingCount} pending` : '';
+  const showPending = sync.pendingCount > 0 && isCloudConfigured() && state.user?.mode === 'supabase';
+  const pending = showPending ? ` · ${sync.pendingCount} pending` : '';
   return `
     <button type="button" class="sync-pill ${cls}" id="top-sync-btn" title="Sync status">
       <span>${label}${pending}</span>
@@ -2568,13 +2688,13 @@ async function handleSaveEntry(formEl) {
     overtime_hours: calc.overtime,
     undertime_hours: calc.undertime,
     attendance_type: attendanceType,
-    tasks: [...state.draftTasks],
-    skills: [...state.draftSkills],
-    tools: [...state.draftTools],
-    problems: String(fd.get('problems') || '').trim(),
-    solutions: String(fd.get('solutions') || '').trim(),
+    tasks: [],
+    skills: [],
+    tools: [],
+    problems: '',
+    solutions: '',
     learnings: String(fd.get('learnings') || '').trim(),
-    plans_tomorrow: String(fd.get('plans_tomorrow') || '').trim(),
+    plans_tomorrow: '',
     mood: String(fd.get('mood') || '😊'),
     energy: Number(fd.get('energy') || 3),
     photo_data_url: state.draftPhotoDataUrl || '',
@@ -2597,7 +2717,8 @@ async function handleSaveEntry(formEl) {
 
   await enqueueSync('journal_entries', 'upsert', record.id, record);
   await syncProfileSummaryMetrics(true);
-  showToast(existing ? 'Entry updated!' : 'Daily entry saved!', 'success');
+  await loadSharedJournals(false);
+  showToast(existing ? 'Journal updated!' : 'Journal saved!', 'success');
   render();
 }
 
@@ -2611,6 +2732,7 @@ function attachGlobalListeners() {
     if (closeBtn && (target === closeBtn || closeBtn.tagName === 'BUTTON')) {
       const kind = closeBtn.getAttribute('data-close-overlay');
       if (kind === 'cal') state.selectedCalendarDate = null;
+      if (kind === 'view') state.viewingEntry = null;
       if (kind === 'student') state.selectedStudent = null;
       if (kind === 'ios') state.showIosGuide = false;
       if (kind === 'confirm') state.confirmDialog = null;
@@ -2678,6 +2800,17 @@ function attachGlobalListeners() {
       e.preventDefault();
       state.activeTab = navBtn.getAttribute('data-nav-tab');
       if (state.activeTab === 'students') loadCommunity();
+      if (state.activeTab === 'dashboard') {
+        loadCommunity(true);
+        loadSharedJournals(true);
+      }
+      render();
+      return;
+    }
+
+    if (target.id === 'refresh-shared-journals-btn') {
+      await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
+      showToast('Shared journals refreshed.', 'info');
       render();
       return;
     }
@@ -2774,84 +2907,13 @@ function attachGlobalListeners() {
       state.presetTimeOut = currentTimeHHMM();
       state.presetBreak = t.breakMinutes;
       state.activeTab = 'log';
-      showToast('Shift captured! Add your tasks and save.', 'success');
+      showToast('Shift captured! Write your journal and save.', 'success');
       render();
       return;
     }
 
     if (target.id === 'whatif-reset-btn') {
       state.whatIf = { extraHours: 0, missedDays: 0 };
-      render();
-      return;
-    }
-
-    // Daily Entry task/skill/tool chips
-    if (target.id === 'add-task-btn') {
-      captureEntryFormDraft();
-      const inp = document.getElementById('task-input');
-      const val = inp?.value.trim();
-      if (val) {
-        state.draftTasks.push(val);
-        inp.value = '';
-        render();
-        document.getElementById('task-input')?.focus();
-      }
-      return;
-    }
-    const remTask = target.closest('[data-remove-task]');
-    if (remTask) {
-      captureEntryFormDraft();
-      state.draftTasks.splice(Number(remTask.getAttribute('data-remove-task')), 1);
-      render();
-      return;
-    }
-
-    if (target.id === 'add-skill-btn') {
-      captureEntryFormDraft();
-      const inp = document.getElementById('skill-input');
-      const val = inp?.value.trim();
-      if (val && !state.draftSkills.includes(val)) {
-        state.draftSkills.push(val);
-        inp.value = '';
-        render();
-        document.getElementById('skill-input')?.focus();
-      }
-      return;
-    }
-    const quickSkill = target.closest('[data-quick-skill]');
-    if (quickSkill) {
-      captureEntryFormDraft();
-      const sk = quickSkill.getAttribute('data-quick-skill');
-      if (sk && !state.draftSkills.includes(sk)) {
-        state.draftSkills.push(sk);
-        render();
-      }
-      return;
-    }
-    const remSkill = target.closest('[data-remove-skill]');
-    if (remSkill) {
-      captureEntryFormDraft();
-      state.draftSkills.splice(Number(remSkill.getAttribute('data-remove-skill')), 1);
-      render();
-      return;
-    }
-
-    if (target.id === 'add-tool-btn') {
-      captureEntryFormDraft();
-      const inp = document.getElementById('tool-input');
-      const val = inp?.value.trim();
-      if (val && !state.draftTools.includes(val)) {
-        state.draftTools.push(val);
-        inp.value = '';
-        render();
-        document.getElementById('tool-input')?.focus();
-      }
-      return;
-    }
-    const remTool = target.closest('[data-remove-tool]');
-    if (remTool) {
-      captureEntryFormDraft();
-      state.draftTools.splice(Number(remTool.getAttribute('data-remove-tool')), 1);
       render();
       return;
     }
@@ -2869,11 +2931,51 @@ function attachGlobalListeners() {
       return;
     }
 
+    // View Own or Shared Entry
+    const viewOwnBtn = target.closest('[data-view-own-entry]');
+    if (viewOwnBtn) {
+      const id = viewOwnBtn.getAttribute('data-view-own-entry');
+      const entry = state.entries.find((x) => x.id === id);
+      if (entry) {
+        state.viewingEntry = {
+          entry,
+          authorName: state.profile?.display_name || 'My Journal',
+          authorUsername: state.profile?.username || '',
+          isOwn: true
+        };
+        renderOverlays();
+      }
+      return;
+    }
+
+    const viewSharedBtn = target.closest('[data-view-shared-entry]');
+    if (viewSharedBtn) {
+      const id = viewSharedBtn.getAttribute('data-view-shared-entry');
+      const entry =
+        (state.sharedJournals.entries || []).find((x) => x.id === id) ||
+        state.entries.find((x) => x.id === id);
+      if (entry) {
+        const isOwn = entry.user_id === state.user?.id;
+        const author = isOwn
+          ? state.profile
+          : (state.community.students || []).find((s) => s.id === entry.user_id);
+        state.viewingEntry = {
+          entry,
+          authorName: author?.display_name || author?.username || 'OJT Student',
+          authorUsername: author?.username || '',
+          isOwn
+        };
+        renderOverlays();
+      }
+      return;
+    }
+
     // Edit / Delete Entry
     const editBtn = target.closest('[data-edit-entry]');
     if (editBtn) {
       const entry = state.entries.find((x) => x.id === editBtn.getAttribute('data-edit-entry'));
       if (entry) {
+        state.viewingEntry = null;
         startNewOrEditEntry(entry);
         state.activeTab = 'log';
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2887,13 +2989,16 @@ function attachGlobalListeners() {
       const id = delBtn.getAttribute('data-delete-entry');
       const entry = state.entries.find((x) => x.id === id);
       if (!entry) return;
-      openConfirm('Delete Entry?', `Remove your log for ${formatDatePretty(entry.entry_date)}?`, 'Delete', async () => {
+      openConfirm('Delete Journal?', `Remove your journal for ${formatDatePretty(entry.entry_date)}?`, 'Delete', async () => {
         const tomb = { ...entry, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() };
         await dbPut('entries', tomb);
         state.entries = state.entries.filter((x) => x.id !== id);
+        if (state.viewingEntry?.entry?.id === id) state.viewingEntry = null;
+        state.selectedCalendarDate = null;
         await enqueueSync('journal_entries', 'upsert', id, tomb);
         await syncProfileSummaryMetrics(true);
-        showToast('Entry deleted.', 'info');
+        await loadSharedJournals(false);
+        showToast('Journal deleted.', 'info');
         render();
       });
       return;
@@ -3046,7 +3151,8 @@ function attachGlobalListeners() {
     // Reports & Export
     if (target.id === 'copy-weekly-summary-btn') {
       const wk = generateWeeklySummaryData();
-      const text = `OJT Weekly Summary (Week of ${wk.selected})\nHours: ${wk.hours} hrs (${wk.count} entries)\nSkills: ${wk.skills.join(', ')}\nTasks:\n- ${wk.tasks.join('\n- ')}`;
+      const lines = wk.journals.map((j) => `- ${j.date} (${j.hours}h): ${j.text}`);
+      const text = `OJT Weekly Summary (Week of ${wk.selected})\nHours: ${wk.hours} hrs (${wk.count} entries)\nJournals:\n${lines.join('\n')}`;
       try {
         await navigator.clipboard.writeText(text);
         showToast('Weekly summary copied to clipboard!', 'success');
@@ -3060,13 +3166,14 @@ function attachGlobalListeners() {
       return;
     }
     if (target.id === 'export-csv-btn') {
-      const headers = ['Date', 'Attendance', 'Time In', 'Time Out', 'Break (min)', 'Hours', 'Overtime', 'Undertime', 'Tasks', 'Skills', 'Tools', 'Learnings', 'Supervisor Remarks'];
+      const headers = ['Date', 'Created At', 'Attendance', 'Time In', 'Time Out', 'Break (min)', 'Hours', 'Overtime', 'Undertime', 'Journal', 'Supervisor Remarks'];
       const rows = state.entries
         .slice()
         .sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1))
         .map((e) =>
           [
             e.entry_date,
+            formatCreatedDateTime(e.created_at),
             e.attendance_type,
             e.time_in,
             e.time_out,
@@ -3074,10 +3181,7 @@ function attachGlobalListeners() {
             e.hours_worked,
             e.overtime_hours,
             e.undertime_hours,
-            (e.tasks || []).join('; '),
-            (e.skills || []).join('; '),
-            (e.tools || []).join('; '),
-            e.learnings,
+            getEntryJournalText(e),
             e.supervisor_remarks
           ]
             .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
@@ -3104,6 +3208,13 @@ function attachGlobalListeners() {
       return;
     }
 
+    if (target.id === 'clear-sync-queue-btn') {
+      await clearSyncQueue();
+      showToast('Pending sync queue cleared.', 'info');
+      render();
+      return;
+    }
+
     if (target.id === 'sync-now-btn' || target.closest('#top-sync-btn')) {
       if (!isCloudConfigured()) {
         if (state.user) {
@@ -3114,8 +3225,12 @@ function attachGlobalListeners() {
         showToast('Add your Supabase URL & Anon Key in Cloud Sync settings.', 'info');
         return;
       }
-      const res = await flushSyncQueue();
-      if (state.user?.mode === 'supabase') await pullRemoteState(state.user.id);
+      const res = await flushSyncQueue(true);
+      if (state.user?.mode === 'supabase') {
+        await pullRemoteState(state.user.id);
+        await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
+      }
+      await refreshQueueMetrics();
       showToast(`Sync complete (${res.synced} pushed).`, 'success');
       render();
       return;
@@ -3378,9 +3493,6 @@ function attachGlobalListeners() {
     if (t.id === 'log-filter-attendance') {
       state.logFilters.attendance = t.value;
       render();
-    } else if (t.id === 'log-filter-skill') {
-      state.logFilters.skill = t.value;
-      render();
     } else if (t.id === 'student-filter-company') {
       state.communityFilters.company = t.value;
       render();
@@ -3430,23 +3542,6 @@ function attachGlobalListeners() {
       } catch (err) {
         showToast(err.message || 'Invalid JSON backup file.', 'error');
       }
-    }
-  });
-
-  // Enter-key support for tasks/skills/tools inputs
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
-    const t = e.target;
-    if (!(t instanceof Element)) return;
-    if (t.id === 'task-input') {
-      e.preventDefault();
-      document.getElementById('add-task-btn')?.click();
-    } else if (t.id === 'skill-input') {
-      e.preventDefault();
-      document.getElementById('add-skill-btn')?.click();
-    } else if (t.id === 'tool-input') {
-      e.preventDefault();
-      document.getElementById('add-tool-btn')?.click();
     }
   });
 }

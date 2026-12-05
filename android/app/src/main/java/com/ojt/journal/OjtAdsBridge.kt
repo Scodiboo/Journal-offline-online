@@ -22,7 +22,6 @@ class OjtAdsBridge(
     private val webView: WebView
 ) {
     companion object {
-        // Real AdMob Ad Unit IDs enabled for main APK
         private const val USE_TEST_ADS = false
 
         private const val TEST_REWARDED_ID = "ca-app-pub-3940256099942544/5224354917"
@@ -35,8 +34,8 @@ class OjtAdsBridge(
         private const val KEY = "adFreeUntil"
         private const val ONE_HOUR_MS = 60L * 60L * 1000L
         private const val MAX_RETRIES = 3
+        private const val MANUAL_WAIT_TIMEOUT_MS = 7000L
 
-        // Random full-screen ad timing windows (only when app is active in foreground and not Ad-Free)
         private const val INITIAL_MIN_DELAY_MS = 45_000L
         private const val INITIAL_MAX_DELAY_MS = 105_000L
         private const val REPEAT_MIN_DELAY_MS = 120_000L
@@ -50,15 +49,23 @@ class OjtAdsBridge(
     private var initialized = false
     private var retryRewardedCount = 0
     private var retryInterstitialCount = 0
+    private var lastLoadError = ""
 
     private var serverAdFree = false
     private var randomAdsAllowed = false
     private var isForeground = true
     private var isShowingAd = false
     private var randomScheduled = false
+    private var pendingManualShow = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val randomAdRunnable = Runnable { onRandomTimerElapsed() }
+    private val manualWaitTimeoutRunnable = Runnable {
+        if (pendingManualShow) {
+            pendingManualShow = false
+            notifyWeb(if (lastLoadError.isNotBlank()) "load_failed" else "not_ready")
+        }
+    }
 
     private val rewardedUnitId get() = if (USE_TEST_ADS) TEST_REWARDED_ID else REAL_REWARDED_ID
     private val interstitialUnitId
@@ -82,6 +89,7 @@ class OjtAdsBridge(
     private fun loadRewardedAd() {
         if (loadingRewarded || rewardedAd != null) return
         loadingRewarded = true
+        notifyWeb("loading")
         RewardedAd.load(
             activity,
             rewardedUnitId,
@@ -91,18 +99,36 @@ class OjtAdsBridge(
                     rewardedAd = ad
                     loadingRewarded = false
                     retryRewardedCount = 0
+                    lastLoadError = ""
+                    if (pendingManualShow) {
+                        pendingManualShow = false
+                        mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+                        showRewarded()
+                        return
+                    }
                     notifyWeb("loaded")
                 }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     rewardedAd = null
                     loadingRewarded = false
-                    // If this unit ID was configured in AdMob as Interstitial instead of Rewarded, load it as Interstitial
+                    lastLoadError = formatLoadError(error)
                     if (interstitialUnitId.isBlank() &&
                         error.message.contains("format", ignoreCase = true)
                     ) {
                         loadInterstitialAd(rewardedUnitId)
                         return
+                    }
+                    if (pendingManualShow && interstitialAd != null) {
+                        pendingManualShow = false
+                        mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+                        showRewarded()
+                        return
+                    }
+                    if (pendingManualShow && !loadingInterstitial) {
+                        pendingManualShow = false
+                        mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+                        notifyWeb("load_failed")
                     }
                     if (retryRewardedCount < MAX_RETRIES) {
                         val delayMs = 3000L * (1L shl retryRewardedCount)
@@ -127,20 +153,47 @@ class OjtAdsBridge(
                     interstitialAd = ad
                     loadingInterstitial = false
                     retryInterstitialCount = 0
+                    if (rewardedAd == null) {
+                        lastLoadError = ""
+                    }
+                    if (pendingManualShow) {
+                        pendingManualShow = false
+                        mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+                        showRewarded()
+                        return
+                    }
                     notifyWeb("loaded")
                 }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     interstitialAd = null
                     loadingInterstitial = false
+                    if (lastLoadError.isBlank()) {
+                        lastLoadError = formatLoadError(error)
+                    }
+                    if (pendingManualShow && !loadingRewarded && rewardedAd == null) {
+                        pendingManualShow = false
+                        mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+                        notifyWeb("load_failed")
+                    }
                     if (retryInterstitialCount < MAX_RETRIES) {
                         val delayMs = 4000L * (1L shl retryInterstitialCount)
                         retryInterstitialCount++
                         mainHandler.postDelayed({ loadInterstitialAd(unitId) }, delayMs)
                     }
+                    notifyWeb("load_failed")
                 }
             }
         )
+    }
+
+    private fun formatLoadError(error: LoadAdError): String {
+        return when (error.code) {
+            AdRequest.ERROR_CODE_NO_FILL -> "No ad fill available right now (AdMob code 3: new ad units can take 1-2 hours or require test device/Play Store)."
+            AdRequest.ERROR_CODE_NETWORK_ERROR -> "Network error while loading AdMob ad."
+            AdRequest.ERROR_CODE_INVALID_REQUEST -> "Invalid AdMob request (${error.message})."
+            else -> "AdMob load error ${error.code}: ${error.message}"
+        }
     }
 
     private fun adFreeUntil(): Long =
@@ -221,7 +274,7 @@ class OjtAdsBridge(
                 }
             }
             rew.show(activity) {
-                // Random automatic ad view does not auto-grant the manual 1h button pass
+                // Random automatic ad view does not auto-grant manual 1h button pass
             }
             return
         }
@@ -237,10 +290,20 @@ class OjtAdsBridge(
         activity.runOnUiThread {
             isForeground = foreground
             if (foreground) {
+                if (rewardedAd == null || (interstitialUnitId.isNotBlank() && interstitialAd == null)) {
+                    retryRewardedCount = 0
+                    retryInterstitialCount = 0
+                    loadRewardedAd()
+                    if (interstitialUnitId.isNotBlank()) {
+                        loadInterstitialAd(interstitialUnitId)
+                    }
+                }
                 if (!randomScheduled && randomAdsAllowed && !hasAnyAdFreeBypass()) {
                     scheduleNextRandomAd(initial = false)
                 }
             } else {
+                pendingManualShow = false
+                mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
                 mainHandler.removeCallbacks(randomAdRunnable)
                 randomScheduled = false
             }
@@ -262,6 +325,12 @@ class OjtAdsBridge(
 
     @JavascriptInterface
     fun isReady(): Boolean = rewardedAd != null || interstitialAd != null
+
+    @JavascriptInterface
+    fun isLoading(): Boolean = loadingRewarded || loadingInterstitial
+
+    @JavascriptInterface
+    fun getLastError(): String = lastLoadError
 
     @JavascriptInterface
     fun setServerAdFree(adFree: Boolean) {
@@ -316,6 +385,8 @@ class OjtAdsBridge(
         activity.runOnUiThread {
             val ad = rewardedAd
             if (ad != null) {
+                pendingManualShow = false
+                mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
                 isShowingAd = true
                 ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                     override fun onAdDismissedFullScreenContent() {
@@ -344,9 +415,10 @@ class OjtAdsBridge(
                 return@runOnUiThread
             }
 
-            // Fallback if unit ID was an Interstitial ad unit
             val inter = interstitialAd
             if (inter != null) {
+                pendingManualShow = false
+                mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
                 isShowingAd = true
                 inter.fullScreenContentCallback = object : FullScreenContentCallback() {
                     override fun onAdDismissedFullScreenContent() {
@@ -370,9 +442,25 @@ class OjtAdsBridge(
                 return@runOnUiThread
             }
 
+            pendingManualShow = true
             retryRewardedCount = 0
-            loadRewardedAd()
-            notifyWeb("not_ready")
+            retryInterstitialCount = 0
+            mainHandler.removeCallbacks(manualWaitTimeoutRunnable)
+            mainHandler.postDelayed(manualWaitTimeoutRunnable, MANUAL_WAIT_TIMEOUT_MS)
+
+            if (!initialized) {
+                MobileAds.initialize(activity) {
+                    initialized = true
+                    activity.runOnUiThread {
+                        loadRewardedAd()
+                        if (interstitialUnitId.isNotBlank()) loadInterstitialAd(interstitialUnitId)
+                    }
+                }
+            } else {
+                loadRewardedAd()
+                if (interstitialUnitId.isNotBlank()) loadInterstitialAd(interstitialUnitId)
+            }
+            notifyWeb("waiting")
         }
     }
 }

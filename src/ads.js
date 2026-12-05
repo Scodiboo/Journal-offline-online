@@ -28,6 +28,8 @@ export function getAdFreeStatus(profile) {
   const plan = isProOrLifetimeProfile(profile);
   let rewardMinutesLeft = 0;
   let isReady = false;
+  let isLoading = false;
+  let lastError = '';
 
   if (ads) {
     try {
@@ -35,9 +37,13 @@ export function getAdFreeStatus(profile) {
         rewardMinutesLeft = Math.max(0, Number(ads.minutesLeft?.() || 0));
       }
       isReady = Boolean(ads.isReady?.());
+      isLoading = Boolean(ads.isLoading?.());
+      lastError = String(ads.getLastError?.() || '');
     } catch {
       rewardMinutesLeft = 0;
       isReady = false;
+      isLoading = false;
+      lastError = '';
     }
   }
 
@@ -49,7 +55,9 @@ export function getAdFreeStatus(profile) {
     expiresAt: plan.expiresAt,
     rewardMinutesLeft,
     isAdFree: plan.hasPaidAccess || rewardMinutesLeft > 0,
-    isReady
+    isReady,
+    isLoading,
+    lastError
   };
 }
 

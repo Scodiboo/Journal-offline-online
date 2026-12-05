@@ -1784,11 +1784,17 @@ function renderAdFreePassSection() {
     statusClass = 'status-text-good';
     planDesc = 'Your 1-hour rewarded ad-free session is currently active.';
   } else if (ad.nativeBridgeAvailable) {
-    planHeadline = 'Standard Plan · Watch Ad for 1h Ad-Free';
-    statusClass = 'status-text-accent';
+    planHeadline = ad.isReady
+      ? 'Standard Plan · Watch Ad for 1h Ad-Free'
+      : ad.isLoading
+        ? 'Standard Plan · Loading AdMob Ad...'
+        : 'Standard Plan · Watch Ad for 1h Ad-Free';
+    statusClass = ad.isReady ? 'status-text-accent' : ad.lastError ? 'status-text-warn' : 'status-text-accent';
     planDesc = ad.isReady
-      ? 'Rewarded ad is ready. Watch one short ad for 1 hour completely ad-free.'
-      : 'Tap below to watch a short rewarded ad for 1 hour ad-free (loading ad in background if needed).';
+      ? 'Ad is loaded and ready. Watch one short ad for 1 hour completely ad-free.'
+      : ad.lastError
+        ? ad.lastError
+        : 'Tap below to load and watch an ad for 1 hour ad-free.';
   }
 
   return `
@@ -3101,11 +3107,18 @@ async function bootstrap() {
     }
   });
   initAdsListener((result) => {
+    const ad = getAdFreeStatus(state.profile);
     if (result === 'rewarded') {
       showToast('1 hour ad-free unlocked!', 'success');
+    } else if (result === 'waiting') {
+      showToast('Loading ad now, it will open automatically when ready...', 'info');
     } else if (result === 'not_ready') {
       refreshNativeAd();
-      showToast('Ad is still loading. Please try again in a few seconds.', 'info');
+      showToast(ad.lastError || 'Ad is still loading. Please try again in a few seconds.', 'info');
+    } else if (result === 'load_failed') {
+      if (state.activeTab === 'settings') {
+        render();
+      }
     } else if (result === 'failed') {
       showToast('Could not display ad right now. Try again shortly.', 'error');
     }

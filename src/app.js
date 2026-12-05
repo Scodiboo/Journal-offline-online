@@ -62,7 +62,9 @@ import {
   formatCountdownHMS,
   getNextAlarmInfo,
   isBackgroundKeepAliveActive,
+  isTodayWorkingSchedule,
   playAlarmChime,
+  resetFiredAlarmsForUser,
   scheduleSnoozeAlarm,
   showOsAlarmNotification,
   startAlarmScheduler,
@@ -1067,6 +1069,7 @@ function renderDashboard() {
       ${(() => {
         const nextAlarm = getNextAlarmInfo(state.alarms, state.settings, state.entries);
         const anyAlarmOn = Boolean(state.alarms?.break_enabled || state.alarms?.lunch_enabled || state.alarms?.afternoon_enabled);
+        const pausedByWorkday = Boolean(anyAlarmOn && state.alarms?.working_days_only && !isTodayWorkingSchedule(state.settings, todayISO()));
         const armed = isBackgroundKeepAliveActive();
         return `
           <section class="card alarm-dashboard-card">
@@ -1077,6 +1080,8 @@ function renderDashboard() {
                   ${
                     nextAlarm
                       ? `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`
+                      : pausedByWorkday
+                      ? 'Paused today because "Only alarm on working days" is enabled.'
                       : anyAlarmOn
                       ? 'All scheduled alarms for today have completed.'
                       : 'No Break or Lunch alarms turned on yet.'
@@ -1084,6 +1089,11 @@ function renderDashboard() {
                 </div>
               </div>
               <div class="row-actions">
+                ${
+                  pausedByWorkday
+                    ? `<button type="button" class="btn btn-primary btn-sm" id="enable-alarms-today-btn">Ring Today Too</button>`
+                    : ''
+                }
                 ${
                   anyAlarmOn
                     ? `<button type="button" class="btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm" id="arm-alarm-btn">
@@ -2047,7 +2057,7 @@ function renderSettingsTab() {
               </div>
               <div class="stack-xs">
                 <label class="check-row">
-                  <input type="checkbox" name="working_days_only" ${al.working_days_only !== false ? 'checked' : ''} />
+                  <input type="checkbox" name="working_days_only" ${al.working_days_only === true ? 'checked' : ''} />
                   <span>Only alarm on working days</span>
                 </label>
                 <label class="check-row">
@@ -2538,6 +2548,14 @@ function startAlarmCountdownTicker() {
     const nextAlarm = getNextAlarmInfo(state.alarms, state.settings, state.entries);
     if (nextAlarm) {
       el.innerHTML = `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`;
+    } else {
+      const anyAlarmOn = Boolean(state.alarms?.break_enabled || state.alarms?.lunch_enabled || state.alarms?.afternoon_enabled);
+      const pausedByWorkday = Boolean(anyAlarmOn && state.alarms?.working_days_only && !isTodayWorkingSchedule(state.settings, todayISO()));
+      el.textContent = pausedByWorkday
+        ? 'Paused today because "Only alarm on working days" is enabled.'
+        : anyAlarmOn
+        ? 'All scheduled alarms for today have completed.'
+        : 'No Break or Lunch alarms turned on yet.';
     }
   }, 1000);
 }
@@ -2865,6 +2883,25 @@ function attachGlobalListeners() {
         render();
       });
       showToast('Alarm snoozed for 5 minutes.', 'info');
+      render();
+      return;
+    }
+
+    if (target.id === 'enable-alarms-today-btn') {
+      unlockAlarmAudio();
+      state.alarms = {
+        ...state.alarms,
+        working_days_only: false,
+        updated_at: new Date().toISOString()
+      };
+      await kvSet(`alarms:${state.user.id}`, state.alarms);
+      await resetFiredAlarmsForUser(state.user.id);
+      if (state.alarms.keep_alive !== false) {
+        await startBackgroundKeepAlive();
+      }
+      startReminderWatcher();
+      startAlarmCountdownTicker();
+      showToast('Alarms enabled for today and armed!', 'success');
       render();
       return;
     }
@@ -3355,6 +3392,7 @@ function attachGlobalListeners() {
       };
       state.alarms = nextAlarms;
       await kvSet(`alarms:${state.user.id}`, nextAlarms);
+      await resetFiredAlarmsForUser(state.user.id);
 
       const anyEnabled = nextAlarms.break_enabled || nextAlarms.lunch_enabled || nextAlarms.afternoon_enabled;
       if (anyEnabled && nextAlarms.keep_alive) {

@@ -4,7 +4,7 @@
  * ============================================================================
  */
 
-const CACHE_NAME = 'ojt-journal-shell-v4';
+const CACHE_NAME = 'ojt-journal-shell-v5';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',
@@ -161,7 +161,7 @@ async function runSwAlarmCheck() {
   const [alarms, settings, firedMapRaw] = await Promise.all([
     readKvFromIndexedDb(`alarms:${user.id}`),
     readKvFromIndexedDb(`settings:${user.id}`),
-    readKvFromIndexedDb(`alarm_fired:${user.id}`)
+    readKvFromIndexedDb(`alarm_sw_notified:${user.id}`)
   ]);
   if (!alarms) return;
 
@@ -193,11 +193,11 @@ async function runSwAlarmCheck() {
   let changed = false;
   for (const c of candidates) {
     const parts = String(c.time).split(':').map(Number);
-    if (parts.length !== 2) continue;
+    if (parts.length < 2) continue;
     const targetMin = parts[0] * 60 + parts[1];
     const key = `${today}:${c.kind}:${c.time}`;
     if (firedMap[key]) continue;
-    if (nowTotalMin >= targetMin && nowTotalMin <= targetMin + 5) {
+    if (nowTotalMin >= targetMin && nowTotalMin <= targetMin + 15) {
       firedMap[key] = new Date().toISOString();
       changed = true;
       await self.registration.showNotification(c.title, {
@@ -217,7 +217,7 @@ async function runSwAlarmCheck() {
     }
   }
   if (changed) {
-    await writeKvToIndexedDb(`alarm_fired:${user.id}`, firedMap);
+    await writeKvToIndexedDb(`alarm_sw_notified:${user.id}`, firedMap);
   }
 }
 
@@ -228,7 +228,7 @@ self.addEventListener('periodicsync', (event) => {
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'CHECK_ALARMS') {
+  if (event.data && (event.data.type === 'CHECK_ALARMS' || event.data.type === 'SYNC_ALARMS')) {
     event.waitUntil(runSwAlarmCheck());
   }
 });

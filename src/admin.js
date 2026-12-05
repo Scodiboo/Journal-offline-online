@@ -4,11 +4,14 @@ import { escapeHtml } from './db.js';
 
 const THEME_STORAGE_KEY = 'ojt_admin_theme';
 
+// Admin session token lives strictly in JS memory (never written to localStorage/sessionStorage)
 const state = {
   supabase: null,
-  session: null,
-  adminStatus: null, // { is_admin, admin_count, email, user_id }
-  authTab: 'signin', // 'signin' | 'signup'
+  needsSetup: false,
+  setupCheckDone: false,
+  adminToken: '',
+  adminUsername: '',
+  activeView: 'users', // 'users' | 'settings'
   users: [],
   loading: false,
   busyUserId: null,
@@ -17,7 +20,6 @@ const state = {
   theme: localStorage.getItem(THEME_STORAGE_KEY) || (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
   lastRefreshedAt: null,
   confirmDialog: null,
-  realtimeChannel: null,
   pollTimer: null
 };
 
@@ -41,10 +43,9 @@ function initSupabase() {
   }
   state.supabase = createClient(cfg.url, cfg.anonKey, {
     auth: {
-      persistSession: true,
-      autoRefreshToken: true,
-      detectSessionInUrl: true,
-      storageKey: 'ojt-admin-auth'
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false
     }
   });
   return state.supabase;
@@ -82,128 +83,184 @@ function iconThemeSvg(dark) {
   return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>`;
 }
 
-async function checkAdminAndLoad(silent = false) {
-  if (!state.supabase || !state.session) return;
+async function checkInitialSetupState() {
+  if (!state.supabase) return;
+  try {
+    const { data, error } = await state.supabase.rpc('admin_needs_setup');
+    if (error) throw error;
+    state.needsSetup = Boolean(data);
+    state.setupCheckDone = true;
+  } catch (err) {
+    state.needsSetup = false;
+    state.setupCheckDone = true;
+    showToast(err.message || 'Run supabase/admin_migration.sql in Supabase SQL Editor first.', 'error');
+  }
+}
+
+async function loadUsers(silent = false) {
+  if (!state.supabase || !state.adminToken) return;
   if (!silent) {
     state.loading = true;
     render();
   }
-
   try {
-    const { data: statusRows, error: statusErr } = await state.supabase.rpc('admin_check_status');
-    if (statusErr) throw statusErr;
-
-    const status = Array.isArray(statusRows) ? statusRows[0] : statusRows;
-    state.adminStatus = status || { is_admin: false, admin_count: 0, email: state.session.user?.email || '' };
-
-    if (state.adminStatus.is_admin) {
-      const { data: usersRows, error: usersErr } = await state.supabase.rpc('admin_list_users');
-      if (usersErr) throw usersErr;
-      state.users = Array.isArray(usersRows) ? usersRows : [];
-      state.lastRefreshedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      ensureRealtimeSubscription();
-    } else {
-      state.users = [];
+    const { data, error } = await state.supabase.rpc('admin_list_users', {
+      p_session_token: state.adminToken
+    });
+    if (error) {
+      if (String(error.message || '').toLowerCase().includes('unauthorized')) {
+        await handleSignOut(false);
+        showToast('Admin session expired. Please sign in again.', 'error');
+        return;
+      }
+      throw error;
     }
+    state.users = Array.isArray(data) ? data : [];
+    state.lastRefreshedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    ensurePolling();
   } catch (err) {
-    showToast(err.message || 'Could not load admin data. Run updated schema.sql in Supabase first.', 'error');
+    showToast(err.message || 'Could not load users.', 'error');
   } finally {
     state.loading = false;
     render();
   }
 }
 
-function ensureRealtimeSubscription() {
-  if (!state.supabase || state.realtimeChannel) return;
-  state.realtimeChannel = state.supabase
-    .channel('admin-profiles-live')
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'profiles' },
-      () => {
-        checkAdminAndLoad(true);
-      }
-    )
-    .subscribe();
-
-  clearInterval(state.pollTimer);
+function ensurePolling() {
+  if (state.pollTimer) return;
   state.pollTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && navigator.onLine && state.adminStatus?.is_admin) {
-      checkAdminAndLoad(true);
+    if (document.visibilityState === 'visible' && navigator.onLine && state.adminToken) {
+      loadUsers(true);
     }
-  }, 20000);
+  }, 10000);
 }
 
-function stopRealtimeAndPolling() {
-  if (state.realtimeChannel && state.supabase) {
-    state.supabase.removeChannel(state.realtimeChannel);
-  }
-  state.realtimeChannel = null;
+function stopPolling() {
   clearInterval(state.pollTimer);
   state.pollTimer = null;
 }
 
-async function handleSignIn(form) {
+async function handleOwnerSetup(form) {
   const fd = new FormData(form);
-  const email = String(fd.get('email') || '').trim().toLowerCase();
+  const username = String(fd.get('username') || '').trim().toLowerCase();
   const password = String(fd.get('password') || '');
-  if (!email || !password) {
-    showToast('Enter admin email and password.', 'error');
+  const confirm = String(fd.get('confirm_password') || '');
+
+  if (!/^[a-z0-9_]{3,32}$/.test(username)) {
+    showToast('Username must be 3 to 32 lowercase letters, numbers, or underscores.', 'error');
     return;
   }
+  if (password.length < 6) {
+    showToast('Password must be at least 6 characters.', 'error');
+    return;
+  }
+  if (password !== confirm) {
+    showToast('Passwords do not match.', 'error');
+    return;
+  }
+
   try {
-    const { data, error } = await state.supabase.auth.signInWithPassword({ email, password });
+    const { data, error } = await state.supabase.rpc('admin_setup_owner', {
+      p_username: username,
+      p_password: password
+    });
     if (error) throw error;
-    state.session = data.session;
-    await checkAdminAndLoad();
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row?.token) throw new Error('Setup failed to return session token.');
+
+    state.adminToken = row.token;
+    state.adminUsername = row.username || username;
+    state.needsSetup = false;
+    state.activeView = 'users';
+    showToast('Owner admin password saved! Signing in...', 'success');
+    await loadUsers();
+  } catch (err) {
+    showToast(err.message || 'Could not save owner admin credentials.', 'error');
+    await checkInitialSetupState();
+    render();
+  }
+}
+
+async function handleSignIn(form) {
+  const fd = new FormData(form);
+  const username = String(fd.get('username') || '').trim().toLowerCase();
+  const password = String(fd.get('password') || '');
+  if (!username || !password) {
+    showToast('Enter admin username and password.', 'error');
+    return;
+  }
+
+  try {
+    const { data, error } = await state.supabase.rpc('admin_login_with_password', {
+      p_username: username,
+      p_password: password
+    });
+    if (error) throw error;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row?.token) throw new Error('Invalid admin username or password.');
+
+    state.adminToken = row.token;
+    state.adminUsername = row.username || username;
+    state.activeView = 'users';
+    showToast(`Signed in as ${state.adminUsername}.`, 'success');
+    await loadUsers();
   } catch (err) {
     showToast(err.message || 'Sign in failed.', 'error');
   }
 }
 
-async function handleSignUp(form) {
+async function handleChangePassword(form) {
   const fd = new FormData(form);
-  const email = String(fd.get('email') || '').trim().toLowerCase();
-  const password = String(fd.get('password') || '');
-  if (!email || password.length < 6) {
-    showToast('Enter a valid email and at least 6 characters for password.', 'error');
+  const newUsername = String(fd.get('new_username') || '').trim().toLowerCase();
+  const currentPassword = String(fd.get('current_password') || '');
+  const newPassword = String(fd.get('new_password') || '');
+  const confirmNew = String(fd.get('confirm_new_password') || '');
+
+  if (!currentPassword) {
+    showToast('Enter your current password.', 'error');
     return;
   }
+  if (newPassword.length < 6) {
+    showToast('New password must be at least 6 characters.', 'error');
+    return;
+  }
+  if (newPassword !== confirmNew) {
+    showToast('New passwords do not match.', 'error');
+    return;
+  }
+
   try {
-    const { data, error } = await state.supabase.auth.signUp({ email, password });
+    const { data, error } = await state.supabase.rpc('admin_change_password', {
+      p_session_token: state.adminToken,
+      p_current_password: currentPassword,
+      p_new_password: newPassword,
+      p_new_username: newUsername || null
+    });
     if (error) throw error;
-    if (!data.session) {
-      showToast('Account created! Confirm your email if required, then sign in.', 'info');
-      state.authTab = 'signin';
-      render();
-      return;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (row?.token) {
+      state.adminToken = row.token;
+      state.adminUsername = row.username || state.adminUsername;
     }
-    state.session = data.session;
-    await checkAdminAndLoad();
+    form.reset();
+    showToast('Admin credentials updated!', 'success');
+    render();
   } catch (err) {
-    showToast(err.message || 'Sign up failed.', 'error');
+    showToast(err.message || 'Could not update password.', 'error');
   }
 }
 
-async function handleClaimFirstAdmin() {
-  try {
-    const { error } = await state.supabase.rpc('bootstrap_first_admin');
-    if (error) throw error;
-    showToast('Admin access granted! Loading users...', 'success');
-    await checkAdminAndLoad();
-  } catch (err) {
-    showToast(err.message || 'Could not claim admin role.', 'error');
-  }
-}
-
-async function handleSignOut() {
-  stopRealtimeAndPolling();
-  if (state.supabase) {
-    await state.supabase.auth.signOut().catch(() => {});
-  }
-  state.session = null;
-  state.adminStatus = null;
+async function handleSignOut(notify = true) {
+  stopPolling();
+  const token = state.adminToken;
+  state.adminToken = '';
+  state.adminUsername = '';
   state.users = [];
+  state.activeView = 'users';
+  if (state.supabase && token) {
+    await state.supabase.rpc('admin_logout', { p_session_token: token }).catch(() => {});
+  }
+  if (notify) showToast('Signed out.', 'info');
   render();
 }
 
@@ -214,7 +271,8 @@ async function applyUserAccess(userId, tier, durationDays = null) {
     const { error } = await state.supabase.rpc('admin_set_user_access', {
       p_target_user_id: userId,
       p_tier: tier,
-      p_duration_days: durationDays
+      p_duration_days: durationDays,
+      p_session_token: state.adminToken
     });
     if (error) throw error;
     const label =
@@ -226,7 +284,7 @@ async function applyUserAccess(userId, tier, durationDays = null) {
             : 'Pro Unlimited No-Ads'
           : 'Free (Ads Enabled)';
     showToast(`Updated access to ${label}.`, 'success');
-    await checkAdminAndLoad(true);
+    await loadUsers(true);
   } catch (err) {
     showToast(err.message || 'Could not update user plan.', 'error');
   } finally {
@@ -243,20 +301,28 @@ function renderTopbar() {
           <div class="brand-mark" aria-hidden="true">OA</div>
           <div>
             <div class="brand-title">OJT Journal Admin</div>
-            <div class="brand-sub">Live Monitor &amp; No-Ads Access</div>
+            <div class="brand-sub">${state.adminUsername ? `Signed in as ${escapeHtml(state.adminUsername)}` : 'Owner Control Center'}</div>
           </div>
         </div>
         <div class="topbar-actions">
           ${
-            state.adminStatus?.is_admin
-              ? `<button type="button" class="btn btn-secondary btn-sm" id="refresh-users-btn">${state.loading ? 'Refreshing...' : 'Refresh'}</button>`
+            state.adminToken
+              ? `
+                <button type="button" class="btn ${state.activeView === 'users' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-view="users">Users</button>
+                <button type="button" class="btn ${state.activeView === 'settings' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-view="settings">Settings</button>
+                ${
+                  state.activeView === 'users'
+                    ? `<button type="button" class="btn btn-secondary btn-sm" id="refresh-users-btn">${state.loading ? 'Refreshing...' : 'Refresh'}</button>`
+                    : ''
+                }
+              `
               : ''
           }
           <button type="button" class="icon-btn" id="admin-theme-btn" aria-label="Toggle theme">
             ${iconThemeSvg(state.theme === 'dark')}
           </button>
           ${
-            state.session
+            state.adminToken
               ? `<button type="button" class="btn btn-ghost btn-sm" id="admin-signout-btn">Sign Out</button>`
               : ''
           }
@@ -267,13 +333,61 @@ function renderTopbar() {
 }
 
 function renderAuthScreen() {
-  const isSignIn = state.authTab === 'signin';
+  if (!state.setupCheckDone) {
+    return `
+      <main class="auth-shell">
+        <section class="auth-card">
+          <h1>OJT Journal Admin</h1>
+          <p class="text-sm muted">Connecting to Supabase...</p>
+        </section>
+      </main>
+    `;
+  }
+
+  if (state.needsSetup) {
+    return `
+      <main class="auth-shell">
+        <section class="auth-card">
+          <div class="row-between">
+            <div>
+              <p class="text-xs muted">First-Time Owner Setup</p>
+              <h1>Set Owner Credentials</h1>
+            </div>
+            <button type="button" class="icon-btn" id="admin-theme-btn" aria-label="Toggle theme">
+              ${iconThemeSvg(state.theme === 'dark')}
+            </button>
+          </div>
+
+          <p class="text-sm muted">
+            Set your single owner admin username and password once. Public registration is disabled—nobody else can create an admin account afterward, and you can change your password anytime in Admin Settings.
+          </p>
+
+          <form id="admin-setup-form" class="field" style="gap:14px;">
+            <div class="field">
+              <label for="setup-username">Admin Username</label>
+              <input id="setup-username" name="username" type="text" value="admin" autocomplete="username" required placeholder="admin" />
+            </div>
+            <div class="field">
+              <label for="setup-pass">Password (min 6 characters)</label>
+              <input id="setup-pass" name="password" type="password" minlength="6" autocomplete="new-password" required placeholder="Choose your owner password" />
+            </div>
+            <div class="field">
+              <label for="setup-confirm">Confirm Password</label>
+              <input id="setup-confirm" name="confirm_password" type="password" minlength="6" autocomplete="new-password" required placeholder="Repeat your password" />
+            </div>
+            <button type="submit" class="btn btn-primary btn-full">Save Owner Admin Password</button>
+          </form>
+        </section>
+      </main>
+    `;
+  }
+
   return `
     <main class="auth-shell">
       <section class="auth-card">
         <div class="row-between">
           <div>
-            <p class="text-xs muted">Control Center</p>
+            <p class="text-xs muted">Owner Access Only</p>
             <h1>OJT Journal Admin</h1>
           </div>
           <button type="button" class="icon-btn" id="admin-theme-btn" aria-label="Toggle theme">
@@ -281,92 +395,60 @@ function renderAuthScreen() {
           </button>
         </div>
 
-        <div class="segmented" role="tablist">
-          <button type="button" class="seg-btn ${isSignIn ? 'active' : ''}" data-auth-tab="signin">Sign In</button>
-          <button type="button" class="seg-btn ${!isSignIn ? 'active' : ''}" data-auth-tab="signup">Create Admin Account</button>
-        </div>
-
-        ${
-          isSignIn
-            ? `
-              <form id="admin-signin-form" class="field" style="gap:14px;">
-                <div class="field">
-                  <label for="admin-email">Admin Email</label>
-                  <input id="admin-email" name="email" type="email" autocomplete="email" required placeholder="admin@example.com" />
-                </div>
-                <div class="field">
-                  <label for="admin-pass">Password</label>
-                  <input id="admin-pass" name="password" type="password" autocomplete="current-password" required />
-                </div>
-                <button type="submit" class="btn btn-primary btn-full">Sign In to Admin</button>
-              </form>
-            `
-            : `
-              <form id="admin-signup-form" class="field" style="gap:14px;">
-                <div class="field">
-                  <label for="admin-reg-email">Email</label>
-                  <input id="admin-reg-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com" />
-                </div>
-                <div class="field">
-                  <label for="admin-reg-pass">Password (min 6 chars)</label>
-                  <input id="admin-reg-pass" name="password" type="password" minlength="6" autocomplete="new-password" required />
-                </div>
-                <button type="submit" class="btn btn-primary btn-full">Create Account</button>
-              </form>
-            `
-        }
+        <form id="admin-signin-form" class="field" style="gap:14px;">
+          <div class="field">
+            <label for="admin-username">Username</label>
+            <input id="admin-username" name="username" type="text" autocomplete="username" required placeholder="admin" />
+          </div>
+          <div class="field">
+            <label for="admin-pass">Password</label>
+            <input id="admin-pass" name="password" type="password" autocomplete="current-password" required placeholder="Enter admin password" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+        </form>
 
         <p class="text-xs muted">
-          Connected to the same Supabase backend as the OJT Digital Journal APK so online presence and ad-free tiers sync live.
+          Connected to your OJT Digital Journal database. Manage live online students and Pro / Lifetime no-ads access.
         </p>
       </section>
     </main>
   `;
 }
 
-function renderOnboardingOrUnauthorized() {
-  const st = state.adminStatus;
-  if (!st) {
-    return `
-      <main class="admin-main">
-        <div class="card">
-          <h2>Checking admin permissions...</h2>
-          <p class="text-sm muted">Verifying your account with Supabase.</p>
-        </div>
-      </main>
-    `;
-  }
-
-  if (st.admin_count === 0) {
-    return `
-      <main class="admin-main">
-        <section class="card" style="max-width:540px;margin:24px auto;">
-          <p class="text-xs muted">First-Time Setup</p>
-          <h2>Claim Admin Access</h2>
-          <p class="text-sm muted">
-            No admin is registered yet on this Supabase project. Signed in as <strong>${escapeHtml(st.email || state.session?.user?.email || '')}</strong>.
-            Tap below to claim owner admin access. Once claimed, no other account can self-promote.
-          </p>
-          <div class="row-actions">
-            <button type="button" class="btn btn-primary" id="claim-admin-btn">Claim Owner Admin Access</button>
-          </div>
-        </section>
-      </main>
-    `;
-  }
-
+function renderSettingsView() {
   return `
     <main class="admin-main">
-      <section class="card" style="max-width:540px;margin:24px auto;">
-        <p class="text-xs" style="color:var(--danger);font-weight:700;">Access Restricted</p>
-        <h2>Not Authorized as Admin</h2>
-        <p class="text-sm muted">
-          Signed in as <strong>${escapeHtml(st.email || state.session?.user?.email || '')}</strong>, which is not listed in <code>public.admin_users</code>.
-          Sign in with your owner admin account or add this user's UUID to <code>public.admin_users</code> in Supabase SQL.
-        </p>
-        <div class="row-actions">
-          <button type="button" class="btn btn-secondary" id="admin-signout-btn">Sign Out</button>
+      <section class="card" style="max-width:560px;">
+        <div>
+          <p class="text-xs muted">Security &amp; Credentials</p>
+          <h2>Admin Settings</h2>
+          <p class="text-sm muted">
+            Update your admin username or password at any time. Changing your password immediately updates the server hash and refreshes your active session.
+          </p>
         </div>
+
+        <form id="admin-change-pass-form" class="field" style="gap:14px;">
+          <div class="field">
+            <label for="chg-username">Admin Username</label>
+            <input id="chg-username" name="new_username" type="text" value="${escapeHtml(state.adminUsername || 'admin')}" required />
+          </div>
+          <div class="field">
+            <label for="chg-current">Current Password</label>
+            <input id="chg-current" name="current_password" type="password" autocomplete="current-password" required />
+          </div>
+          <div class="field">
+            <label for="chg-new">New Password (min 6 characters)</label>
+            <input id="chg-new" name="new_password" type="password" minlength="6" autocomplete="new-password" required />
+          </div>
+          <div class="field">
+            <label for="chg-confirm">Confirm New Password</label>
+            <input id="chg-confirm" name="confirm_new_password" type="password" minlength="6" autocomplete="new-password" required />
+          </div>
+          <div class="row-actions">
+            <button type="submit" class="btn btn-primary">Update Admin Credentials</button>
+            <button type="button" class="btn btn-secondary" data-view="users">Back to Users</button>
+          </div>
+        </form>
       </section>
     </main>
   `;
@@ -428,7 +510,7 @@ function renderDashboard() {
           <div>
             <h2>Student Users &amp; Live Presence</h2>
             <p class="text-xs muted">
-              ${state.lastRefreshedAt ? `Last synced at ${escapeHtml(state.lastRefreshedAt)} · Live updates enabled` : 'Syncing users...'}
+              ${state.lastRefreshedAt ? `Last synced at ${escapeHtml(state.lastRefreshedAt)} · Auto-refresh every 10s` : 'Syncing users...'}
             </p>
           </div>
           <span class="text-xs muted tabular">${filtered.length} shown</span>
@@ -576,10 +658,10 @@ function render() {
     return;
   }
 
-  if (!state.session) {
+  if (!state.adminToken) {
     appEl.innerHTML = renderAuthScreen();
-  } else if (!state.adminStatus?.is_admin) {
-    appEl.innerHTML = renderTopbar() + renderOnboardingOrUnauthorized();
+  } else if (state.activeView === 'settings') {
+    appEl.innerHTML = renderTopbar() + renderSettingsView();
   } else {
     appEl.innerHTML = renderTopbar() + renderDashboard();
   }
@@ -597,9 +679,9 @@ function bindListeners() {
       return;
     }
 
-    const authTab = target.closest('[data-auth-tab]');
-    if (authTab) {
-      state.authTab = authTab.getAttribute('data-auth-tab');
+    const viewBtn = target.closest('[data-view]');
+    if (viewBtn) {
+      state.activeView = viewBtn.getAttribute('data-view');
       render();
       return;
     }
@@ -610,12 +692,7 @@ function bindListeners() {
     }
 
     if (target.id === 'refresh-users-btn') {
-      await checkAdminAndLoad();
-      return;
-    }
-
-    if (target.id === 'claim-admin-btn') {
-      await handleClaimFirstAdmin();
+      await loadUsers();
       return;
     }
 
@@ -676,12 +753,15 @@ function bindListeners() {
   document.addEventListener('submit', async (e) => {
     const form = e.target;
     if (!(form instanceof HTMLFormElement)) return;
-    if (form.id === 'admin-signin-form') {
+    if (form.id === 'admin-setup-form') {
+      e.preventDefault();
+      await handleOwnerSetup(form);
+    } else if (form.id === 'admin-signin-form') {
       e.preventDefault();
       await handleSignIn(form);
-    } else if (form.id === 'admin-signup-form') {
+    } else if (form.id === 'admin-change-pass-form') {
       e.preventDefault();
-      await handleSignUp(form);
+      await handleChangePassword(form);
     }
   });
 
@@ -702,25 +782,11 @@ function bindListeners() {
 async function bootstrap() {
   initSupabase();
   bindListeners();
-
-  if (state.supabase) {
-    const { data } = await state.supabase.auth.getSession();
-    state.session = data?.session || null;
-    state.supabase.auth.onAuthStateChange((_event, session) => {
-      state.session = session || null;
-      if (!state.session) {
-        stopRealtimeAndPolling();
-        state.adminStatus = null;
-        state.users = [];
-        render();
-      }
-    });
-    if (state.session) {
-      await checkAdminAndLoad();
-      return;
-    }
-  }
   render();
+  if (state.supabase) {
+    await checkInitialSetupState();
+    render();
+  }
 }
 
 bootstrap();

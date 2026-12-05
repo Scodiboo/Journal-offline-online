@@ -1,7 +1,9 @@
 -- ============================================================================
--- OJT DIGITAL JOURNAL — ADMIN & NO-ADS MIGRATION (RUN ON EXISTING DATABASE)
+-- OJT DIGITAL JOURNAL — ADMIN & NO-ADS MIGRATION (SINGLE-OWNER ADMIN AUTH)
 -- Copy this ENTIRE file into a new Supabase SQL Editor query and click Run.
 -- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 1. Add Pro / Lifetime entitlement columns to existing profiles table
 ALTER TABLE public.profiles
@@ -12,7 +14,7 @@ ALTER TABLE public.profiles
 
 CREATE INDEX IF NOT EXISTS idx_profiles_access_tier ON public.profiles (access_tier);
 
--- 2. Admin users table
+-- 2. Legacy admin_users table (optional) + Single-Owner Admin Credentials & Sessions
 CREATE TABLE IF NOT EXISTS public.admin_users (
   user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   email text NOT NULL DEFAULT '',
@@ -25,6 +27,27 @@ ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "admin_users_self_read" ON public.admin_users;
 CREATE POLICY "admin_users_self_read" ON public.admin_users
   FOR SELECT USING (auth.uid() = user_id);
+
+-- Single-row owner credential table (RLS locked: no direct client access)
+CREATE TABLE IF NOT EXISTS public.admin_settings (
+  id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  admin_username text UNIQUE NOT NULL CHECK (admin_username ~ '^[a-z0-9_]{3,32}$'),
+  password_hash text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.admin_settings ENABLE ROW LEVEL SECURITY;
+
+-- Server-verified opaque session tokens (SHA-256 hashed at rest; RLS locked)
+CREATE TABLE IF NOT EXISTS public.admin_sessions (
+  token_hash text PRIMARY KEY,
+  admin_username text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.admin_sessions ENABLE ROW LEVEL SECURITY;
 
 -- 3. Protect entitlement columns from student self-escalation
 CREATE OR REPLACE FUNCTION public.protect_profile_entitlement_fields()
@@ -55,7 +78,7 @@ CREATE TRIGGER trg_protect_profile_entitlement
   FOR EACH ROW
   EXECUTE FUNCTION public.protect_profile_entitlement_fields();
 
--- 4. Presence heartbeat RPC
+-- 4. Presence heartbeat & entitlement RPCs for the Student APK
 CREATE OR REPLACE FUNCTION public.heartbeat_presence(p_is_online boolean DEFAULT true)
 RETURNS void
 LANGUAGE plpgsql
@@ -79,7 +102,6 @@ $fn$;
 REVOKE ALL ON FUNCTION public.heartbeat_presence(boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.heartbeat_presence(boolean) TO authenticated;
 
--- 5. Student entitlement check RPC
 CREATE OR REPLACE FUNCTION public.get_my_entitlement()
 RETURNS TABLE (
   access_tier text,
@@ -112,69 +134,247 @@ $fn$;
 REVOKE ALL ON FUNCTION public.get_my_entitlement() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_my_entitlement() TO authenticated;
 
--- 6. Admin status check RPC
-CREATE OR REPLACE FUNCTION public.admin_check_status()
-RETURNS TABLE (
-  is_admin boolean,
-  admin_count integer,
-  email text,
-  user_id uuid
-)
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, auth
-AS $fn$
-  SELECT
-    EXISTS (SELECT 1 FROM public.admin_users a WHERE a.user_id = auth.uid()) AS is_admin,
-    (SELECT count(*)::integer FROM public.admin_users) AS admin_count,
-    COALESCE((SELECT u.email::text FROM auth.users u WHERE u.id = auth.uid()), '') AS email,
-    auth.uid() AS user_id;
-$fn$;
+-- 5. Single-Owner Admin Auth RPCs (server-side bcrypt + SHA-256 session tokens)
 
-REVOKE ALL ON FUNCTION public.admin_check_status() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_check_status() TO authenticated;
-
--- 7. One-time first-run admin bootstrap RPC
-CREATE OR REPLACE FUNCTION public.bootstrap_first_admin()
-RETURNS boolean
+-- Internal helper: validates session token OR Supabase admin_users row
+CREATE OR REPLACE FUNCTION public.is_valid_admin_caller(p_session_token text DEFAULT NULL)
+RETURNS text
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, auth
+SET search_path = public, extensions, auth
 AS $fn$
 DECLARE
-  v_uid uuid := auth.uid();
-  v_count integer;
-  v_email text;
+  v_username text;
+  v_token_hash text;
 BEGIN
-  IF v_uid IS NULL THEN
-    RAISE EXCEPTION 'Sign in first before claiming admin access.';
-  END IF;
+  IF p_session_token IS NOT NULL AND length(trim(p_session_token)) > 16 THEN
+    v_token_hash := encode(digest(trim(p_session_token), 'sha256'), 'hex');
+    SELECT s.admin_username
+    INTO v_username
+    FROM public.admin_sessions s
+    WHERE s.token_hash = v_token_hash
+      AND s.expires_at > now()
+    LIMIT 1;
 
-  LOCK TABLE public.admin_users IN EXCLUSIVE MODE;
-
-  SELECT count(*)::integer INTO v_count FROM public.admin_users;
-  IF v_count > 0 THEN
-    IF EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = v_uid) THEN
-      RETURN true;
+    IF v_username IS NOT NULL THEN
+      RETURN v_username;
     END IF;
-    RAISE EXCEPTION 'An admin is already configured. Add additional admins directly in Supabase SQL.';
   END IF;
 
-  SELECT COALESCE(u.email::text, '') INTO v_email FROM auth.users u WHERE u.id = v_uid;
+  IF auth.uid() IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.admin_users a WHERE a.user_id = auth.uid()
+  ) THEN
+    SELECT COALESCE(u.email::text, 'admin') INTO v_username
+    FROM auth.users u WHERE u.id = auth.uid();
+    RETURN COALESCE(v_username, 'admin');
+  END IF;
 
-  INSERT INTO public.admin_users (user_id, email, role)
-  VALUES (v_uid, v_email, 'owner');
-
-  RETURN true;
+  RETURN NULL;
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION public.bootstrap_first_admin() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin() TO authenticated;
+REVOKE ALL ON FUNCTION public.is_valid_admin_caller(text) FROM PUBLIC;
 
--- 8. Admin live user list RPC
+-- Tells the Admin login screen whether initial owner password setup is still needed
+CREATE OR REPLACE FUNCTION public.admin_needs_setup()
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $fn$
+  SELECT NOT EXISTS (SELECT 1 FROM public.admin_settings WHERE id = 1);
+$fn$;
+
+REVOKE ALL ON FUNCTION public.admin_needs_setup() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_needs_setup() TO anon, authenticated;
+
+-- One-time first-run setup: locks permanently once the single owner sets username + password
+CREATE OR REPLACE FUNCTION public.admin_setup_owner(
+  p_username text,
+  p_password text
+)
+RETURNS TABLE (
+  token text,
+  username text,
+  expires_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $fn$
+DECLARE
+  v_user text := lower(trim(COALESCE(p_username, '')));
+  v_pass text := COALESCE(p_password, '');
+  v_raw_token text;
+  v_hash text;
+  v_exp timestamptz := now() + interval '12 hours';
+BEGIN
+  IF v_user !~ '^[a-z0-9_]{3,32}$' THEN
+    RAISE EXCEPTION 'Username must be 3 to 32 lowercase letters, numbers, or underscores.';
+  END IF;
+  IF length(v_pass) < 6 THEN
+    RAISE EXCEPTION 'Password must be at least 6 characters.';
+  END IF;
+
+  LOCK TABLE public.admin_settings IN EXCLUSIVE MODE;
+
+  IF EXISTS (SELECT 1 FROM public.admin_settings WHERE id = 1) THEN
+    RAISE EXCEPTION 'Owner admin account is already configured. Please sign in.';
+  END IF;
+
+  INSERT INTO public.admin_settings (id, admin_username, password_hash)
+  VALUES (1, v_user, crypt(v_pass, gen_salt('bf', 10)));
+
+  v_raw_token := encode(gen_random_bytes(32), 'hex');
+  v_hash := encode(digest(v_raw_token, 'sha256'), 'hex');
+
+  INSERT INTO public.admin_sessions (token_hash, admin_username, expires_at)
+  VALUES (v_hash, v_user, v_exp);
+
+  RETURN QUERY SELECT v_raw_token, v_user, v_exp;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION public.admin_setup_owner(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_setup_owner(text, text) TO anon, authenticated;
+
+-- Authenticates the single owner admin with username + password
+CREATE OR REPLACE FUNCTION public.admin_login_with_password(
+  p_username text,
+  p_password text
+)
+RETURNS TABLE (
+  token text,
+  username text,
+  expires_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $fn$
+DECLARE
+  v_user text := lower(trim(COALESCE(p_username, '')));
+  v_pass text := COALESCE(p_password, '');
+  v_row public.admin_settings%ROWTYPE;
+  v_raw_token text;
+  v_hash text;
+  v_exp timestamptz := now() + interval '12 hours';
+BEGIN
+  SELECT * INTO v_row FROM public.admin_settings WHERE id = 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Admin credentials are not set up yet.';
+  END IF;
+
+  IF v_row.admin_username <> v_user OR v_row.password_hash <> crypt(v_pass, v_row.password_hash) THEN
+    RAISE EXCEPTION 'Invalid admin username or password.';
+  END IF;
+
+  DELETE FROM public.admin_sessions WHERE public.admin_sessions.expires_at < now();
+
+  v_raw_token := encode(gen_random_bytes(32), 'hex');
+  v_hash := encode(digest(v_raw_token, 'sha256'), 'hex');
+
+  INSERT INTO public.admin_sessions (token_hash, admin_username, expires_at)
+  VALUES (v_hash, v_row.admin_username, v_exp);
+
+  RETURN QUERY SELECT v_raw_token, v_row.admin_username, v_exp;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION public.admin_login_with_password(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_login_with_password(text, text) TO anon, authenticated;
+
+-- Changes the owner admin password (and optional username) from Admin Settings
+CREATE OR REPLACE FUNCTION public.admin_change_password(
+  p_session_token text,
+  p_current_password text,
+  p_new_password text,
+  p_new_username text DEFAULT NULL
+)
+RETURNS TABLE (
+  token text,
+  username text,
+  expires_at timestamptz
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $fn$
+DECLARE
+  v_caller text;
+  v_row public.admin_settings%ROWTYPE;
+  v_next_user text;
+  v_raw_token text;
+  v_hash text;
+  v_exp timestamptz := now() + interval '12 hours';
+BEGIN
+  v_caller := public.is_valid_admin_caller(p_session_token);
+  IF v_caller IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized: Please sign in as admin.';
+  END IF;
+
+  IF length(COALESCE(p_new_password, '')) < 6 THEN
+    RAISE EXCEPTION 'New password must be at least 6 characters.';
+  END IF;
+
+  SELECT * INTO v_row FROM public.admin_settings WHERE id = 1;
+  IF NOT FOUND OR v_row.password_hash <> crypt(COALESCE(p_current_password, ''), v_row.password_hash) THEN
+    RAISE EXCEPTION 'Current password is incorrect.';
+  END IF;
+
+  v_next_user := CASE
+    WHEN p_new_username IS NOT NULL AND length(trim(p_new_username)) > 0
+      THEN lower(trim(p_new_username))
+    ELSE v_row.admin_username
+  END;
+
+  IF v_next_user !~ '^[a-z0-9_]{3,32}$' THEN
+    RAISE EXCEPTION 'Username must be 3 to 32 lowercase letters, numbers, or underscores.';
+  END IF;
+
+  UPDATE public.admin_settings
+  SET
+    admin_username = v_next_user,
+    password_hash = crypt(p_new_password, gen_salt('bf', 10)),
+    updated_at = now()
+  WHERE id = 1;
+
+  DELETE FROM public.admin_sessions;
+
+  v_raw_token := encode(gen_random_bytes(32), 'hex');
+  v_hash := encode(digest(v_raw_token, 'sha256'), 'hex');
+  INSERT INTO public.admin_sessions (token_hash, admin_username, expires_at)
+  VALUES (v_hash, v_next_user, v_exp);
+
+  RETURN QUERY SELECT v_raw_token, v_next_user, v_exp;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION public.admin_change_password(text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_change_password(text, text, text, text) TO anon, authenticated;
+
+-- Signs out an admin session cleanly on the server
+CREATE OR REPLACE FUNCTION public.admin_logout(p_session_token text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $fn$
+BEGIN
+  IF p_session_token IS NOT NULL AND length(trim(p_session_token)) > 16 THEN
+    DELETE FROM public.admin_sessions
+    WHERE token_hash = encode(digest(trim(p_session_token), 'sha256'), 'hex');
+  END IF;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION public.admin_logout(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_logout(text) TO anon, authenticated;
+
+-- 6. Admin live user list & Pro/Lifetime access controls
 DROP FUNCTION IF EXISTS public.admin_list_users();
-CREATE OR REPLACE FUNCTION public.admin_list_users()
+DROP FUNCTION IF EXISTS public.admin_list_users(text);
+CREATE OR REPLACE FUNCTION public.admin_list_users(p_session_token text DEFAULT NULL)
 RETURNS TABLE (
   id uuid,
   username text,
@@ -198,10 +398,13 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, auth
+SET search_path = public, extensions, auth
 AS $fn$
+DECLARE
+  v_caller text;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM public.admin_users a WHERE a.user_id = auth.uid()) THEN
+  v_caller := public.is_valid_admin_caller(p_session_token);
+  IF v_caller IS NULL THEN
     RAISE EXCEPTION 'Unauthorized: Admin access required.';
   END IF;
 
@@ -239,14 +442,16 @@ BEGIN
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION public.admin_list_users() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_list_users() TO authenticated;
+REVOKE ALL ON FUNCTION public.admin_list_users(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_list_users(text) TO anon, authenticated;
 
--- 9. Admin grant/revoke Pro & Lifetime RPC
+DROP FUNCTION IF EXISTS public.admin_set_user_access(uuid, text, integer);
+DROP FUNCTION IF EXISTS public.admin_set_user_access(uuid, text, integer, text);
 CREATE OR REPLACE FUNCTION public.admin_set_user_access(
   p_target_user_id uuid,
   p_tier text,
-  p_duration_days integer DEFAULT NULL
+  p_duration_days integer DEFAULT NULL,
+  p_session_token text DEFAULT NULL
 )
 RETURNS TABLE (
   id uuid,
@@ -257,22 +462,21 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, auth
+SET search_path = public, extensions, auth
 AS $fn$
 DECLARE
-  v_admin_email text;
+  v_caller text;
   v_tier text := lower(trim(COALESCE(p_tier, '')));
   v_expires timestamptz := NULL;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM public.admin_users a WHERE a.user_id = auth.uid()) THEN
+  v_caller := public.is_valid_admin_caller(p_session_token);
+  IF v_caller IS NULL THEN
     RAISE EXCEPTION 'Unauthorized: Admin access required.';
   END IF;
 
   IF v_tier NOT IN ('free', 'pro', 'lifetime') THEN
     RAISE EXCEPTION 'Invalid access tier: %. Allowed: free, pro, lifetime.', p_tier;
   END IF;
-
-  SELECT COALESCE(u.email::text, 'admin') INTO v_admin_email FROM auth.users u WHERE u.id = auth.uid();
 
   IF v_tier = 'pro' AND p_duration_days IS NOT NULL AND p_duration_days > 0 THEN
     v_expires := now() + make_interval(days => p_duration_days);
@@ -295,7 +499,7 @@ BEGIN
       access_tier = v_tier,
       access_granted_at = now(),
       access_expires_at = v_expires,
-      granted_by = v_admin_email,
+      granted_by = v_caller,
       updated_at = now()
     WHERE public.profiles.id = p_target_user_id;
   END IF;
@@ -311,10 +515,10 @@ BEGIN
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION public.admin_set_user_access(uuid, text, integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_set_user_access(uuid, text, integer) TO authenticated;
+REVOKE ALL ON FUNCTION public.admin_set_user_access(uuid, text, integer, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_set_user_access(uuid, text, integer, text) TO anon, authenticated;
 
--- 10. Enable realtime on profiles & reload API schema cache
+-- 7. Enable realtime on profiles & reload API schema cache
 DO $do$
 BEGIN
   IF NOT EXISTS (

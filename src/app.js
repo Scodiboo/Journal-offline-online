@@ -20,6 +20,7 @@ import {
   getAdFreeStatus,
   initAdsListener,
   refreshNativeAd,
+  syncNativeAdPolicy,
   triggerRewardedAd
 } from './ads.js';
 
@@ -2129,16 +2130,20 @@ function render() {
   document.documentElement.classList.toggle('dark', state.theme === 'dark');
 
   if (!state.user) {
+    syncNativeAdPolicy(null, false);
     rootEl.innerHTML = renderAuthScreen();
     renderOverlays();
     return;
   }
 
   if (!state.settings?.setup_completed) {
+    syncNativeAdPolicy(state.profile, false);
     rootEl.innerHTML = renderSetupWizard();
     renderOverlays();
     return;
   }
+
+  syncNativeAdPolicy(state.profile, !state.activeAlarmAlert);
 
   const tabs = [
     { id: 'dashboard', label: 'Home', icon: 'home' },

@@ -90,3 +90,15 @@ export function refreshNativeAd() {
     ads.refreshAd();
   }
 }
+
+export function syncNativeAdPolicy(profile, randomAdsAllowed) {
+  const ads = typeof window !== 'undefined' ? window.OjtAds : null;
+  if (!ads) return;
+  try {
+    const plan = isProOrLifetimeProfile(profile);
+    ads.setServerAdFree?.(Boolean(plan.hasPaidAccess));
+    ads.setRandomAdsAllowed?.(Boolean(randomAdsAllowed && !plan.hasPaidAccess));
+  } catch {
+    // Ignore bridge errors on older APK builds
+  }
+}

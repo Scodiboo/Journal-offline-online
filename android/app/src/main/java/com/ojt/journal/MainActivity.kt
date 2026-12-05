@@ -33,6 +33,7 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var adsBridge: OjtAdsBridge? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraOutputUri: Uri? = null
 
@@ -98,7 +99,9 @@ class MainActivity : AppCompatActivity() {
 
             addJavascriptInterface(OjtAndroidBridge(this@MainActivity), "OjtAndroid")
             if (BuildConfig.ENABLE_ADS) {
-                addJavascriptInterface(OjtAdsBridge(this@MainActivity, this), "OjtAds")
+                val bridge = OjtAdsBridge(this@MainActivity, this)
+                adsBridge = bridge
+                addJavascriptInterface(bridge, "OjtAds")
             }
 
             webViewClient = object : WebViewClient() {
@@ -198,5 +201,21 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        adsBridge?.setForeground(true)
+    }
+
+    override fun onPause() {
+        adsBridge?.setForeground(false)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        adsBridge?.destroy()
+        adsBridge = null
+        super.onDestroy()
     }
 }

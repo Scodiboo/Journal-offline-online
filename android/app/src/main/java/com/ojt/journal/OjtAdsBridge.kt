@@ -11,64 +11,133 @@ import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.interstitial.InterstitialAd
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
+import kotlin.random.Random
 
 class OjtAdsBridge(
     private val activity: Activity,
     private val webView: WebView
 ) {
     companion object {
-        private const val TEST_ID = "ca-app-pub-3940256099942544/5224354917"
-        private const val REAL_ID = "ca-app-pub-4482068140906328/2603242796"
+        // Real AdMob Ad Unit IDs enabled for main APK
+        private const val USE_TEST_ADS = false
+
+        private const val TEST_REWARDED_ID = "ca-app-pub-3940256099942544/5224354917"
+        private const val TEST_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
+
+        private const val REAL_REWARDED_ID = "ca-app-pub-4482068140906328/2603242796"
+        private const val REAL_INTERSTITIAL_ID = "ca-app-pub-4482068140906328/6966615903"
 
         private const val PREFS = "ojt_ads"
         private const val KEY = "adFreeUntil"
         private const val ONE_HOUR_MS = 60L * 60L * 1000L
         private const val MAX_RETRIES = 3
+
+        // Random full-screen ad timing windows (only when app is active in foreground and not Ad-Free)
+        private const val INITIAL_MIN_DELAY_MS = 45_000L
+        private const val INITIAL_MAX_DELAY_MS = 105_000L
+        private const val REPEAT_MIN_DELAY_MS = 120_000L
+        private const val REPEAT_MAX_DELAY_MS = 270_000L
     }
 
     private var rewardedAd: RewardedAd? = null
-    private var loading = false
+    private var interstitialAd: InterstitialAd? = null
+    private var loadingRewarded = false
+    private var loadingInterstitial = false
     private var initialized = false
-    private var retryCount = 0
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private var retryRewardedCount = 0
+    private var retryInterstitialCount = 0
 
-    private val adUnitId get() = if (BuildConfig.DEBUG) TEST_ID else REAL_ID
+    private var serverAdFree = false
+    private var randomAdsAllowed = false
+    private var isForeground = true
+    private var isShowingAd = false
+    private var randomScheduled = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val randomAdRunnable = Runnable { onRandomTimerElapsed() }
+
+    private val rewardedUnitId get() = if (USE_TEST_ADS) TEST_REWARDED_ID else REAL_REWARDED_ID
+    private val interstitialUnitId
+        get() = if (USE_TEST_ADS) TEST_INTERSTITIAL_ID else REAL_INTERSTITIAL_ID
 
     init {
         activity.runOnUiThread {
             MobileAds.initialize(activity) {
                 initialized = true
-                activity.runOnUiThread { loadAd() }
+                activity.runOnUiThread {
+                    loadRewardedAd()
+                    if (interstitialUnitId.isNotBlank()) {
+                        loadInterstitialAd(interstitialUnitId)
+                    }
+                    scheduleNextRandomAd(initial = true)
+                }
             }
         }
     }
 
-    private fun loadAd() {
-        if (loading || rewardedAd != null) return
-        loading = true
+    private fun loadRewardedAd() {
+        if (loadingRewarded || rewardedAd != null) return
+        loadingRewarded = true
         RewardedAd.load(
             activity,
-            adUnitId,
+            rewardedUnitId,
             AdRequest.Builder().build(),
             object : RewardedAdLoadCallback() {
                 override fun onAdLoaded(ad: RewardedAd) {
                     rewardedAd = ad
-                    loading = false
-                    retryCount = 0
+                    loadingRewarded = false
+                    retryRewardedCount = 0
                     notifyWeb("loaded")
                 }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     rewardedAd = null
-                    loading = false
-                    if (retryCount < MAX_RETRIES) {
-                        val delayMs = 3000L * (1L shl retryCount)
-                        retryCount++
-                        mainHandler.postDelayed({ loadAd() }, delayMs)
+                    loadingRewarded = false
+                    // If this unit ID was configured in AdMob as Interstitial instead of Rewarded, load it as Interstitial
+                    if (interstitialUnitId.isBlank() &&
+                        error.message.contains("format", ignoreCase = true)
+                    ) {
+                        loadInterstitialAd(rewardedUnitId)
+                        return
+                    }
+                    if (retryRewardedCount < MAX_RETRIES) {
+                        val delayMs = 3000L * (1L shl retryRewardedCount)
+                        retryRewardedCount++
+                        mainHandler.postDelayed({ loadRewardedAd() }, delayMs)
                     }
                     notifyWeb("load_failed")
+                }
+            }
+        )
+    }
+
+    private fun loadInterstitialAd(unitId: String) {
+        if (unitId.isBlank() || loadingInterstitial || interstitialAd != null) return
+        loadingInterstitial = true
+        InterstitialAd.load(
+            activity,
+            unitId,
+            AdRequest.Builder().build(),
+            object : InterstitialAdLoadCallback() {
+                override fun onAdLoaded(ad: InterstitialAd) {
+                    interstitialAd = ad
+                    loadingInterstitial = false
+                    retryInterstitialCount = 0
+                    notifyWeb("loaded")
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    interstitialAd = null
+                    loadingInterstitial = false
+                    if (retryInterstitialCount < MAX_RETRIES) {
+                        val delayMs = 4000L * (1L shl retryInterstitialCount)
+                        retryInterstitialCount++
+                        mainHandler.postDelayed({ loadInterstitialAd(unitId) }, delayMs)
+                    }
                 }
             }
         )
@@ -77,12 +146,109 @@ class OjtAdsBridge(
     private fun adFreeUntil(): Long =
         activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY, 0L)
 
+    private fun hasAnyAdFreeBypass(): Boolean =
+        serverAdFree || System.currentTimeMillis() < adFreeUntil()
+
     private fun notifyWeb(result: String) {
         webView.post {
             webView.evaluateJavascript(
                 "window.onOjtAdResult && window.onOjtAdResult('$result')", null
             )
         }
+    }
+
+    private fun scheduleNextRandomAd(initial: Boolean = false) {
+        mainHandler.removeCallbacks(randomAdRunnable)
+        randomScheduled = false
+        if (!isForeground || !randomAdsAllowed || hasAnyAdFreeBypass()) return
+
+        val delayMs = if (initial) {
+            Random.nextLong(INITIAL_MIN_DELAY_MS, INITIAL_MAX_DELAY_MS + 1)
+        } else {
+            Random.nextLong(REPEAT_MIN_DELAY_MS, REPEAT_MAX_DELAY_MS + 1)
+        }
+        randomScheduled = true
+        mainHandler.postDelayed(randomAdRunnable, delayMs)
+    }
+
+    private fun onRandomTimerElapsed() {
+        randomScheduled = false
+        if (!isForeground || !randomAdsAllowed || hasAnyAdFreeBypass() || isShowingAd || activity.isFinishing) {
+            scheduleNextRandomAd(initial = false)
+            return
+        }
+
+        val inter = interstitialAd
+        if (inter != null) {
+            isShowingAd = true
+            inter.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdDismissedFullScreenContent() {
+                    interstitialAd = null
+                    isShowingAd = false
+                    val nextUnit = if (interstitialUnitId.isNotBlank()) interstitialUnitId else rewardedUnitId
+                    loadInterstitialAd(nextUnit)
+                    scheduleNextRandomAd(initial = false)
+                }
+
+                override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                    interstitialAd = null
+                    isShowingAd = false
+                    val nextUnit = if (interstitialUnitId.isNotBlank()) interstitialUnitId else rewardedUnitId
+                    loadInterstitialAd(nextUnit)
+                    scheduleNextRandomAd(initial = false)
+                }
+            }
+            inter.show(activity)
+            return
+        }
+
+        val rew = rewardedAd
+        if (rew != null) {
+            isShowingAd = true
+            rew.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdDismissedFullScreenContent() {
+                    rewardedAd = null
+                    isShowingAd = false
+                    loadRewardedAd()
+                    scheduleNextRandomAd(initial = false)
+                }
+
+                override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                    rewardedAd = null
+                    isShowingAd = false
+                    loadRewardedAd()
+                    scheduleNextRandomAd(initial = false)
+                }
+            }
+            rew.show(activity) {
+                // Random automatic ad view does not auto-grant the manual 1h button pass
+            }
+            return
+        }
+
+        loadRewardedAd()
+        if (interstitialUnitId.isNotBlank()) {
+            loadInterstitialAd(interstitialUnitId)
+        }
+        scheduleNextRandomAd(initial = false)
+    }
+
+    fun setForeground(foreground: Boolean) {
+        activity.runOnUiThread {
+            isForeground = foreground
+            if (foreground) {
+                if (!randomScheduled && randomAdsAllowed && !hasAnyAdFreeBypass()) {
+                    scheduleNextRandomAd(initial = false)
+                }
+            } else {
+                mainHandler.removeCallbacks(randomAdRunnable)
+                randomScheduled = false
+            }
+        }
+    }
+
+    fun destroy() {
+        mainHandler.removeCallbacksAndMessages(null)
     }
 
     @JavascriptInterface
@@ -95,19 +261,52 @@ class OjtAdsBridge(
     }
 
     @JavascriptInterface
-    fun isReady(): Boolean = rewardedAd != null
+    fun isReady(): Boolean = rewardedAd != null || interstitialAd != null
+
+    @JavascriptInterface
+    fun setServerAdFree(adFree: Boolean) {
+        activity.runOnUiThread {
+            serverAdFree = adFree
+            if (adFree) {
+                mainHandler.removeCallbacks(randomAdRunnable)
+                randomScheduled = false
+            } else if (!randomScheduled && isForeground && randomAdsAllowed) {
+                scheduleNextRandomAd(initial = true)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun setRandomAdsAllowed(allowed: Boolean) {
+        activity.runOnUiThread {
+            randomAdsAllowed = allowed
+            if (allowed && isForeground && !hasAnyAdFreeBypass()) {
+                if (!randomScheduled) {
+                    scheduleNextRandomAd(initial = true)
+                }
+            } else {
+                mainHandler.removeCallbacks(randomAdRunnable)
+                randomScheduled = false
+            }
+        }
+    }
 
     @JavascriptInterface
     fun refreshAd() {
         activity.runOnUiThread {
-            retryCount = 0
+            retryRewardedCount = 0
+            retryInterstitialCount = 0
             if (!initialized) {
                 MobileAds.initialize(activity) {
                     initialized = true
-                    activity.runOnUiThread { loadAd() }
+                    activity.runOnUiThread {
+                        loadRewardedAd()
+                        if (interstitialUnitId.isNotBlank()) loadInterstitialAd(interstitialUnitId)
+                    }
                 }
             } else {
-                loadAd()
+                loadRewardedAd()
+                if (interstitialUnitId.isNotBlank()) loadInterstitialAd(interstitialUnitId)
             }
         }
     }
@@ -116,33 +315,64 @@ class OjtAdsBridge(
     fun showRewarded() {
         activity.runOnUiThread {
             val ad = rewardedAd
-            if (ad == null) {
-                retryCount = 0
-                loadAd()
-                notifyWeb("not_ready")
+            if (ad != null) {
+                isShowingAd = true
+                ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                    override fun onAdDismissedFullScreenContent() {
+                        rewardedAd = null
+                        isShowingAd = false
+                        loadRewardedAd()
+                        notifyWeb("dismissed")
+                    }
+
+                    override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                        rewardedAd = null
+                        isShowingAd = false
+                        loadRewardedAd()
+                        notifyWeb("failed")
+                    }
+                }
+
+                ad.show(activity) {
+                    val until = System.currentTimeMillis() + ONE_HOUR_MS
+                    activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .edit().putLong(KEY, until).apply()
+                    mainHandler.removeCallbacks(randomAdRunnable)
+                    randomScheduled = false
+                    notifyWeb("rewarded")
+                }
                 return@runOnUiThread
             }
 
-            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-                override fun onAdDismissedFullScreenContent() {
-                    rewardedAd = null
-                    loadAd()
-                    notifyWeb("dismissed")
-                }
+            // Fallback if unit ID was an Interstitial ad unit
+            val inter = interstitialAd
+            if (inter != null) {
+                isShowingAd = true
+                inter.fullScreenContentCallback = object : FullScreenContentCallback() {
+                    override fun onAdDismissedFullScreenContent() {
+                        interstitialAd = null
+                        isShowingAd = false
+                        val until = System.currentTimeMillis() + ONE_HOUR_MS
+                        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            .edit().putLong(KEY, until).apply()
+                        loadInterstitialAd(if (interstitialUnitId.isNotBlank()) interstitialUnitId else rewardedUnitId)
+                        notifyWeb("rewarded")
+                    }
 
-                override fun onAdFailedToShowFullScreenContent(error: AdError) {
-                    rewardedAd = null
-                    loadAd()
-                    notifyWeb("failed")
+                    override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                        interstitialAd = null
+                        isShowingAd = false
+                        loadInterstitialAd(if (interstitialUnitId.isNotBlank()) interstitialUnitId else rewardedUnitId)
+                        notifyWeb("failed")
+                    }
                 }
+                inter.show(activity)
+                return@runOnUiThread
             }
 
-            ad.show(activity) {
-                val until = System.currentTimeMillis() + ONE_HOUR_MS
-                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().putLong(KEY, until).apply()
-                notifyWeb("rewarded")
-            }
+            retryRewardedCount = 0
+            loadRewardedAd()
+            notifyWeb("not_ready")
         }
     }
 }

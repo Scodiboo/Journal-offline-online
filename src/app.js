@@ -16,6 +16,7 @@
  */
 
 import { jsPDF } from 'jspdf';
+import './ads.js';
 
 import { getSupabaseConfig, saveSupabaseConfig } from './config.js';
 import {

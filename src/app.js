@@ -3230,8 +3230,12 @@ function attachGlobalListeners() {
         await pullRemoteState(state.user.id);
         await Promise.all([loadCommunity(false), loadSharedJournals(false)]);
       }
-      await refreshQueueMetrics();
-      showToast(`Sync complete (${res.synced} pushed).`, 'success');
+      const remaining = await refreshQueueMetrics();
+      if (res.failed > 0 || remaining > 0) {
+        showToast(res.lastError ? `Sync failed: ${res.lastError}` : `${remaining} item(s) still pending in queue.`, 'error');
+      } else {
+        showToast(res.synced > 0 ? `Synced ${res.synced} change(s)!` : 'Everything is synced!', 'success');
+      }
       render();
       return;
     }
@@ -3300,7 +3304,7 @@ function attachGlobalListeners() {
         ...state.settings,
         required_hours: Math.max(1, Number(fd.get('required_hours') || 486)),
         start_date: String(fd.get('start_date') || todayISO()),
-        target_end_date: String(fd.get('target_end_date') || ''),
+        target_end_date: String(fd.get('target_end_date') || '') || null,
         time_in: String(fd.get('time_in') || '08:00'),
         time_out: String(fd.get('time_out') || '17:00'),
         lunch_minutes: Math.max(0, Number(fd.get('lunch_minutes') || 60)),

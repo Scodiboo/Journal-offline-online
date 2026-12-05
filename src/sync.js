@@ -21,6 +21,8 @@ let realtimeChannel = null;
 let heartbeatTimer = null;
 let retryTimer = null;
 let isFlushing = false;
+let pendingFlushRequested = false;
+let pendingFlushForce = false;
 
 const statusListeners = new Set();
 let syncState = {
@@ -87,7 +89,7 @@ export async function pruneSyncQueue(activeUserId = null) {
   const queue = await dbGetAll('sync_queue');
   for (const item of queue) {
     const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
-    if (!activeUserId || (owner && owner !== activeUserId)) {
+    if (!activeUserId || !owner || owner !== activeUserId) {
       await dbDelete('sync_queue', item.id);
     }
   }
@@ -101,6 +103,7 @@ export async function clearSyncQueue() {
   for (const item of queue) {
     await dbDelete('sync_queue', item.id);
   }
+  emitSyncState({ lastError: '' });
   await refreshQueueMetrics();
 }
 
@@ -132,7 +135,7 @@ export async function refreshQueueMetrics() {
   const activeItems = sessionUserId
     ? queue.filter((item) => {
         const owner = item.owner_id || item.payload?.user_id || item.payload?.follower_id || item.payload?.id;
-        return !owner || owner === sessionUserId;
+        return owner === sessionUserId;
       })
     : [];
   const pendingCount = activeItems.length;
@@ -143,8 +146,14 @@ export async function refreshQueueMetrics() {
     emitSyncState({ mode: 'local', pendingCount: 0, lastSyncedAt, lastError: '' });
   } else if (isFlushing) {
     emitSyncState({ mode: 'syncing', pendingCount, lastSyncedAt });
+  } else if (pendingCount > 0) {
+    emitSyncState({
+      mode: 'error',
+      pendingCount,
+      lastSyncedAt
+    });
   } else {
-    emitSyncState({ mode: 'synced', pendingCount, lastSyncedAt, lastError: '' });
+    emitSyncState({ mode: 'synced', pendingCount: 0, lastSyncedAt, lastError: '' });
   }
   return pendingCount;
 }
@@ -206,20 +215,30 @@ async function uploadProofIfNeeded(entry, userId) {
   return entry.photo_path || null;
 }
 
+function emptyToNull(val) {
+  if (val === '' || val === undefined || val === null) return null;
+  return val;
+}
+
 /**
  * Flushes queued offline mutations to Supabase using last-write-wins (`updated_at`).
  */
 export async function flushSyncQueue(force = false) {
-  if (isFlushing || !navigator.onLine || !supabase) {
+  if (isFlushing) {
+    pendingFlushRequested = true;
+    if (force) pendingFlushForce = true;
+    return { synced: 0, failed: 0, lastError: '' };
+  }
+  if (!navigator.onLine || !supabase) {
     await refreshQueueMetrics();
-    return { synced: 0, failed: 0 };
+    return { synced: 0, failed: 0, lastError: '' };
   }
 
   const { data: sessionData } = await supabase.auth.getSession();
   const sessionUser = sessionData?.session?.user;
   if (!sessionUser) {
     await refreshQueueMetrics();
-    return { synced: 0, failed: 0 };
+    return { synced: 0, failed: 0, lastError: '' };
   }
 
   await pruneSyncQueue(sessionUser.id);
@@ -228,66 +247,110 @@ export async function flushSyncQueue(force = false) {
 
   let synced = 0;
   let failed = 0;
-  const now = Date.now();
-  const queue = (await dbGetAll('sync_queue')).sort((a, b) =>
-    a.updated_at > b.updated_at ? 1 : -1
-  );
+  let lastError = '';
 
-  for (const item of queue) {
-    if (!force && item.next_retry_at && item.next_retry_at > now) {
-      continue;
-    }
-    try {
-      let cleanPayload = { ...item.payload };
+  try {
+    let runForce = force;
+    do {
+      pendingFlushRequested = false;
+      pendingFlushForce = false;
+      const now = Date.now();
+      const queue = (await dbGetAll('sync_queue')).sort((a, b) =>
+        a.updated_at > b.updated_at ? 1 : -1
+      );
 
-      if (item.table === 'journal_entries') {
-        const photoPath = await uploadProofIfNeeded(cleanPayload, sessionUser.id);
-        delete cleanPayload.photo_data_url;
-        delete cleanPayload.photo_synced;
-        cleanPayload.photo_path = photoPath;
-        cleanPayload.user_id = sessionUser.id;
-      } else if (item.table === 'ojt_settings') {
-        delete cleanPayload.pin_hash; // Keep PIN lock strictly device-local
-        cleanPayload.user_id = sessionUser.id;
-      } else if (item.table === 'todos' || item.table === 'contacts') {
-        cleanPayload.user_id = sessionUser.id;
-      } else if (item.table === 'connections') {
-        cleanPayload.follower_id = sessionUser.id;
-      } else if (item.table === 'profiles') {
-        cleanPayload.id = sessionUser.id;
+      for (const item of queue) {
+        if (!runForce && item.next_retry_at && item.next_retry_at > now) {
+          continue;
+        }
+        try {
+          let cleanPayload = { ...item.payload };
+
+          if (item.table === 'journal_entries') {
+            const photoPath = await uploadProofIfNeeded(cleanPayload, sessionUser.id);
+            delete cleanPayload.photo_data_url;
+            delete cleanPayload.photo_synced;
+            cleanPayload.photo_path = photoPath;
+            cleanPayload.user_id = sessionUser.id;
+            cleanPayload.tasks = Array.isArray(cleanPayload.tasks) ? cleanPayload.tasks : [];
+            cleanPayload.skills = Array.isArray(cleanPayload.skills) ? cleanPayload.skills : [];
+            cleanPayload.tools = Array.isArray(cleanPayload.tools) ? cleanPayload.tools : [];
+            cleanPayload.break_minutes = Math.max(0, Number(cleanPayload.break_minutes) || 0);
+            cleanPayload.hours_worked = Math.max(0, Number(cleanPayload.hours_worked) || 0);
+            cleanPayload.overtime_hours = Math.max(0, Number(cleanPayload.overtime_hours) || 0);
+            cleanPayload.undertime_hours = Math.max(0, Number(cleanPayload.undertime_hours) || 0);
+            cleanPayload.energy = Math.min(5, Math.max(1, Number(cleanPayload.energy) || 3));
+            cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
+          } else if (item.table === 'ojt_settings') {
+            delete cleanPayload.pin_hash; // Keep PIN lock strictly device-local
+            cleanPayload.user_id = sessionUser.id;
+            cleanPayload.start_date = emptyToNull(cleanPayload.start_date);
+            cleanPayload.target_end_date = emptyToNull(cleanPayload.target_end_date);
+          } else if (item.table === 'todos') {
+            cleanPayload.user_id = sessionUser.id;
+            cleanPayload.due_date = emptyToNull(cleanPayload.due_date);
+            cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
+          } else if (item.table === 'contacts') {
+            cleanPayload.user_id = sessionUser.id;
+            cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
+          } else if (item.table === 'connections') {
+            cleanPayload.follower_id = sessionUser.id;
+            cleanPayload.deleted_at = emptyToNull(cleanPayload.deleted_at);
+          } else if (item.table === 'profiles') {
+            cleanPayload.id = sessionUser.id;
+            cleanPayload.start_date = emptyToNull(cleanPayload.start_date);
+          }
+
+          let { error } = await supabase.from(item.table).upsert(cleanPayload);
+
+          // Recover automatically if a duplicate active entry exists for the same date
+          if (error && error.code === '23505' && item.table === 'journal_entries' && !cleanPayload.deleted_at) {
+            await supabase
+              .from('journal_entries')
+              .update({ deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+              .eq('user_id', sessionUser.id)
+              .eq('entry_date', cleanPayload.entry_date)
+              .neq('id', cleanPayload.id)
+              .is('deleted_at', null);
+            const retryRes = await supabase.from(item.table).upsert(cleanPayload);
+            error = retryRes.error;
+          }
+
+          if (error) throw error;
+
+          await dbDelete('sync_queue', item.id);
+          synced += 1;
+        } catch (err) {
+          failed += 1;
+          lastError = err.message || 'Sync error';
+          const attempts = (item.attempts || 0) + 1;
+          const backoffMs = Math.min(60000, 2000 * Math.pow(2, attempts - 1));
+          await dbPut('sync_queue', {
+            ...item,
+            attempts,
+            next_retry_at: Date.now() + backoffMs
+          });
+          emitSyncState({ lastError });
+        }
       }
-
-      const { error } = await supabase.from(item.table).upsert(cleanPayload);
-      if (error) throw error;
-
-      await dbDelete('sync_queue', item.id);
-      synced += 1;
-    } catch (err) {
-      failed += 1;
-      const attempts = (item.attempts || 0) + 1;
-      const backoffMs = Math.min(60000, 2000 * Math.pow(2, attempts - 1));
-      await dbPut('sync_queue', {
-        ...item,
-        attempts,
-        next_retry_at: Date.now() + backoffMs
-      });
-      emitSyncState({ lastError: err.message || 'Sync paused; will retry automatically.' });
-    }
+      runForce = pendingFlushForce;
+    } while (pendingFlushRequested && navigator.onLine);
+  } finally {
+    isFlushing = false;
   }
 
-  isFlushing = false;
   if (synced > 0) {
     await kvSet('last_synced_at', new Date().toISOString());
   }
   const remaining = await refreshQueueMetrics();
   if (failed > 0 && navigator.onLine) {
-    emitSyncState({ mode: 'error' });
+    emitSyncState({ mode: 'error', pendingCount: remaining, lastError });
     clearTimeout(retryTimer);
     retryTimer = setTimeout(() => flushSyncQueue(), 5000);
   } else if (remaining === 0 && navigator.onLine && supabase) {
-    emitSyncState({ mode: 'synced', lastError: '' });
+    emitSyncState({ mode: 'synced', pendingCount: 0, lastError: '' });
   }
-  return { synced, failed };
+  return { synced, failed, lastError };
 }
 
 /**

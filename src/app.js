@@ -62,6 +62,7 @@ import {
   formatCountdownHMS,
   getNextAlarmInfo,
   isBackgroundKeepAliveActive,
+  isNativeAndroidApp,
   isTodayWorkingSchedule,
   playAlarmChime,
   resetFiredAlarmsForUser,
@@ -1095,10 +1096,12 @@ function renderDashboard() {
                     : ''
                 }
                 ${
-                  anyAlarmOn
+                  anyAlarmOn && !isNativeAndroidApp()
                     ? `<button type="button" class="btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm" id="arm-alarm-btn">
                          ${armed ? 'Background Armed ✓' : 'Arm Background Alarm'}
                        </button>`
+                    : anyAlarmOn && isNativeAndroidApp()
+                    ? `<span class="status-tag status-emerald">Android Alarm Armed ✓</span>`
                     : ''
                 }
                 <button type="button" class="btn btn-secondary btn-sm" data-open-alarms="1">Edit Times</button>
@@ -2210,7 +2213,7 @@ function renderSettingsTab() {
 }
 
 function renderPwaInstallButton(expanded = false) {
-  if (state.isStandalone) return '';
+  if (state.isStandalone || isNativeAndroidApp()) return '';
   const isIOS = /iphone|ipad|ipod/.test(navigator.userAgent.toLowerCase());
   if (state.deferredInstallPrompt) {
     return `<button type="button" class="btn btn-primary ${expanded ? '' : 'btn-sm'}" id="pwa-install-btn">Install App</button>`;
@@ -2760,7 +2763,12 @@ async function downloadDatesPicturesPdf() {
       }
     }
 
-    doc.save(`ojt-dates-pictures-${todayISO()}.pdf`);
+    const pdfFilename = `ojt-dates-pictures-${todayISO()}.pdf`;
+    if (isNativeAndroidApp()) {
+      downloadBlob(doc.output('blob'), pdfFilename);
+    } else {
+      doc.save(pdfFilename);
+    }
     showToast('PDF downloaded!', 'success');
   } catch (err) {
     showToast(err?.message || 'Could not generate PDF.', 'error');
@@ -3255,6 +3263,18 @@ function attachGlobalListeners() {
     }
 
     if (target.id === 'test-alarm-btn') {
+      const toneSelect = document.getElementById('alarm-tone');
+      const tone = (toneSelect instanceof HTMLSelectElement ? toneSelect.value : null) || state.alarms?.sound_tone || 'loud_ring';
+      if (isNativeAndroidApp()) {
+        /** @type {any} */ (window).OjtAndroid.testAlarm(tone);
+        state.activeAlarmAlert = {
+          kind: 'test',
+          title: 'Test Alarm Ringing',
+          body: 'Your loud native Android alarm is ringing! Tap Dismiss Alarm to stop it.'
+        };
+        renderOverlays();
+        return;
+      }
       unlockAlarmAudio();
       if (state.alarms?.keep_alive !== false) {
         await startBackgroundKeepAlive();
@@ -3262,8 +3282,6 @@ function attachGlobalListeners() {
       if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
         await Notification.requestPermission();
       }
-      const toneSelect = document.getElementById('alarm-tone');
-      const tone = (toneSelect instanceof HTMLSelectElement ? toneSelect.value : null) || state.alarms?.sound_tone || 'loud_ring';
       playAlarmChime(12000, tone);
       try {
         navigator.vibrate?.([500, 150, 500, 150, 500]);
@@ -3640,6 +3658,17 @@ function attachGlobalListeners() {
 }
 
 function downloadBlob(blob, filename) {
+  const androidBridge = /** @type {any} */ (window).OjtAndroid;
+  if (androidBridge?.saveExportedFile) {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        androidBridge.saveExportedFile(reader.result, filename, blob.type || 'application/octet-stream');
+      }
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

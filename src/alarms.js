@@ -478,6 +478,19 @@ export function stopAlarmChime() {
     }
   }
   updateMediaSessionMetadata(false);
+  try {
+    /** @type {any} */ (window).OjtAndroid?.stopRingingAlarm?.();
+  } catch {
+    // ignore
+  }
+}
+
+export function isNativeAndroidApp() {
+  try {
+    return Boolean(/** @type {any} */ (window).OjtAndroid?.isAndroidApp?.());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -733,6 +746,15 @@ export function scheduleSnoozeAlarm(item, minutes = 5, alarms, onTrigger) {
   };
   activeSnoozeTarget = { ...snoozedItem, timeMs: targetMs };
 
+  if (isNativeAndroidApp()) {
+    try {
+      /** @type {any} */ (window).OjtAndroid.scheduleSnooze(snoozedItem.title, snoozedItem.body, minutes);
+    } catch {
+      // ignore
+    }
+    return targetMs;
+  }
+
   snoozeTimeoutId = setTimeout(async () => {
     activeSnoozeTarget = null;
     snoozeTimeoutId = null;
@@ -760,6 +782,13 @@ export function clearSnoozeAlarm() {
 }
 
 export async function syncAlarmsWithServiceWorker(alarms, settings) {
+  if (isNativeAndroidApp()) {
+    try {
+      /** @type {any} */ (window).OjtAndroid.syncAlarms(JSON.stringify({ alarms, settings }));
+    } catch {
+      // ignore
+    }
+  }
   if (!('serviceWorker' in navigator)) return;
   try {
     const reg = await navigator.serviceWorker.getRegistration();
@@ -894,15 +923,17 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
           firedMap[fireKey] = new Date().toISOString();
           mapChanged = true;
 
-          if (alarms.sound_enabled !== false) {
-            playAlarmChime(300000, alarms.sound_tone || 'loud_ring');
-            try {
-              navigator.vibrate?.([500, 150, 500, 150, 500, 150, 500]);
-            } catch {
-              // ignore
+          if (!isNativeAndroidApp()) {
+            if (alarms.sound_enabled !== false) {
+              playAlarmChime(300000, alarms.sound_tone || 'loud_ring');
+              try {
+                navigator.vibrate?.([500, 150, 500, 150, 500, 150, 500]);
+              } catch {
+                // ignore
+              }
             }
+            showOsAlarmNotification(item.title, item.body, `ojt-alarm-${item.kind}`);
           }
-          showOsAlarmNotification(item.title, item.body, `ojt-alarm-${item.kind}`);
           if (onTrigger) onTrigger(item);
         }
       }

@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/assets/*
+!android/app/src/main/assets/.gitkeep

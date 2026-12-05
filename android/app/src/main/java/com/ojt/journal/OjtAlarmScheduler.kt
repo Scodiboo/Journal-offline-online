@@ -50,12 +50,12 @@ object OjtAlarmScheduler {
         val alarms = root.optJSONObject("alarms") ?: return
         val settings = root.optJSONObject("settings") ?: JSONObject()
 
-        val workingDaysOnly = alarms.optBoolean("working_days_only", false)
+        val workingDaysOnly = false
         val soundEnabled = alarms.optBoolean("sound_enabled", true)
         val soundTone = alarms.optString("sound_tone", "loud_ring")
 
-        val workingDays = parseWorkingDays(settings.optJSONArray("working_days"))
-        val holidayDates = parseHolidayDates(settings.optJSONArray("holidays"))
+        val workingDays = emptySet<Int>()
+        val holidayDates = emptySet<String>()
 
         if (alarms.optBoolean("break_enabled", false)) {
             val timeStr = alarms.optString("break_time", "")
@@ -65,7 +65,7 @@ object OjtAlarmScheduler {
                 requestCode = REQ_BREAK,
                 kind = "break",
                 timeStr = timeStr,
-                title = "Break Time!",
+                title = "Break Time",
                 body = "It is ${format12h(timeStr)} — take your ${mins}-minute break.",
                 workingDaysOnly = workingDaysOnly,
                 workingDays = workingDays,
@@ -83,7 +83,7 @@ object OjtAlarmScheduler {
                 requestCode = REQ_LUNCH,
                 kind = "lunch",
                 timeStr = timeStr,
-                title = "Lunch Break!",
+                title = "Lunch Break",
                 body = "It is ${format12h(timeStr)} — enjoy your ${mins}-minute lunch break.",
                 workingDaysOnly = workingDaysOnly,
                 workingDays = workingDays,
@@ -101,25 +101,8 @@ object OjtAlarmScheduler {
                 requestCode = REQ_AFTERNOON,
                 kind = "afternoon",
                 timeStr = timeStr,
-                title = "Afternoon Break!",
+                title = "Afternoon Break",
                 body = "It is ${format12h(timeStr)} — take your ${mins}-minute afternoon break.",
-                workingDaysOnly = workingDaysOnly,
-                workingDays = workingDays,
-                holidayDates = holidayDates,
-                soundEnabled = soundEnabled,
-                soundTone = soundTone
-            )
-        }
-
-        if (settings.optBoolean("reminder_enabled", false)) {
-            val timeStr = settings.optString("reminder_time", "")
-            scheduleNextMatch(
-                context = context,
-                requestCode = REQ_REMINDER,
-                kind = "reminder",
-                timeStr = timeStr,
-                title = "OJT Journal Reminder",
-                body = "Don't forget to log today's OJT hours and journal before heading out!",
                 workingDaysOnly = workingDaysOnly,
                 workingDays = workingDays,
                 holidayDates = holidayDates,

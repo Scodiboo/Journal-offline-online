@@ -7,13 +7,13 @@
  */
 
 export const BADGE_CATALOG = [
-  { id: 'first_day', title: 'First Day', desc: 'Logged your very first OJT entry', icon: '🌱' },
-  { id: 'hours_50', title: '50 Hours', desc: 'Reached 50 rendered OJT hours', icon: '⏱️' },
-  { id: 'hours_100', title: '100 Hours', desc: 'Crossed the 100-hour milestone', icon: '💯' },
-  { id: 'perfect_week', title: 'Perfect Week', desc: '5+ consecutive scheduled days Present/Remote', icon: '🔥' },
-  { id: 'halfway', title: 'Halfway', desc: 'Completed 50% of required OJT hours', icon: '⛰️' },
-  { id: 'hours_250', title: '250 Hours', desc: 'Completed 250 hours of training', icon: '⚡' },
-  { id: 'finished', title: 'Finished', desc: 'Completed 100% of required OJT hours', icon: '🎓' }
+  { id: 'first_day', title: 'First Day', desc: 'Logged your very first OJT entry', icon: '01' },
+  { id: 'hours_50', title: '50 Hours', desc: 'Reached 50 rendered OJT hours', icon: '50' },
+  { id: 'hours_100', title: '100 Hours', desc: 'Crossed the 100-hour milestone', icon: '100' },
+  { id: 'perfect_week', title: 'Perfect Week', desc: '5+ consecutive scheduled days Present/Remote', icon: '5D' },
+  { id: 'halfway', title: 'Halfway', desc: 'Completed 50% of required OJT hours', icon: '50%' },
+  { id: 'hours_250', title: '250 Hours', desc: 'Completed 250 hours of training', icon: '250' },
+  { id: 'finished', title: 'Finished', desc: 'Completed 100% of required OJT hours', icon: '100%' }
 ];
 
 export function todayISO() {

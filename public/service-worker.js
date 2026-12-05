@@ -4,7 +4,7 @@
  * ============================================================================
  */
 
-const CACHE_NAME = 'ojt-journal-shell-v5';
+const CACHE_NAME = 'ojt-journal-shell-v6';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',

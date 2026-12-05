@@ -3,25 +3,23 @@
  * OJT DIGITAL JOURNAL — MAIN VANILLA JAVASCRIPT APPLICATION
  * ============================================================================
  * Sections:
- *  1. State & Constants
+ *  1. State, SVG Icons & Avatar Helpers
  *  2. Safe DOM, Formatting & Modal Helpers
- *  3. Auth, Username Validation & PIN Lock
+ *  3. Auth & Account Recovery
  *  4. First-Time OJT Setup Wizard
- *  5. Dashboard (Quota Calculator, What-If, SVG Charts, Clock In/Out)
- *  6. Daily Entry Form, Photo Proof, Search & Entry List
- *  7. Calendar View & Day Inspector Sheet
- *  8. Extras (Weekly Summary, Skills, To-Do, Contacts, Final Report, Export)
- *  9. Profile, Security, Cloud Sync & PWA Install Prompt
- * 10. Bootstrap & Service Worker Registration
+ *  5. Home (Shift Tracker, Quota Progress, Recent Journals, Photos PDF, Charts)
+ *  6. Journal (Daily Entry Form, Photo Proof, Search & History)
+ *  7. Calendar View & Day Details Sheet
+ *  8. Alarms (Dedicated Break & Lunch Alarm Controls)
+ *  9. Profile, Schedule, Reports & Backup
+ * 10. Overlays, Master Shell, Listeners & Bootstrap
  */
 
 import { jsPDF } from 'jspdf';
 import './ads.js';
 
-import { getSupabaseConfig, saveSupabaseConfig } from './config.js';
 import {
   compressImage,
-  dbGet,
   dbGetAll,
   dbPut,
   escapeHtml,
@@ -33,7 +31,6 @@ import {
   uid
 } from './db.js';
 import {
-  BADGE_CATALOG,
   computeHoursBreakdown,
   computeQuotaStats,
   getScheduledDailyHours,
@@ -44,17 +41,13 @@ import {
   todayISO
 } from './quota.js';
 import {
-  clearSyncQueue,
   enqueueSync,
   exportLocalBackup,
   flushSyncQueue,
   getSupabase,
-  getSyncState,
   hydrateMissingEntryPhotos,
   importLocalBackup,
   initSupabaseClient,
-  isCloudConfigured,
-  onSyncStatusChange,
   pullRemoteState,
   refreshQueueMetrics
 } from './sync.js';
@@ -64,7 +57,6 @@ import {
   getNextAlarmInfo,
   isBackgroundKeepAliveActive,
   isNativeAndroidApp,
-  isTodayWorkingSchedule,
   playAlarmChime,
   resetFiredAlarmsForUser,
   scheduleSnoozeAlarm,
@@ -79,20 +71,8 @@ import {
 } from './alarms.js';
 
 /* ============================================================================
- * 1. STATE & CONSTANTS
+ * 1. STATE, SVG ICONS & AVATAR HELPERS
  * ============================================================================ */
-
-const AVATAR_EMOJIS = ['🎓', '💻', '🛠️', '📐', '📊', '🧪', '🎨', '🚀', '🌿', '⚡', '📘', '🧭'];
-const MOODS = ['😊', '🔥', '😌', '🤔', '😓', '🎉'];
-const WEEKDAY_LABELS = [
-  { val: 1, short: 'Mon' },
-  { val: 2, short: 'Tue' },
-  { val: 3, short: 'Wed' },
-  { val: 4, short: 'Thu' },
-  { val: 5, short: 'Fri' },
-  { val: 6, short: 'Sat' },
-  { val: 0, short: 'Sun' }
-];
 
 const state = {
   user: null, // { id, email, mode: 'supabase' | 'local' }
@@ -101,15 +81,11 @@ const state = {
   alarms: null,
   activeAlarmAlert: null,
   entries: [],
-  todos: [],
-  contacts: [],
-  activeTab: 'dashboard', // 'dashboard' | 'log' | 'calendar' | 'settings'
-  settingsSubTab: 'profile', // 'profile' | 'schedule' | 'reports' | 'extras' | 'cloud'
+  activeTab: 'dashboard', // 'dashboard' | 'log' | 'calendar' | 'alarms' | 'settings'
+  settingsSubTab: 'profile', // 'profile' | 'reports'
   theme: 'light',
-  pinLocked: false,
   authMode: 'login', // 'login' | 'signup' | 'reset' | 'recovery'
   localAccountsHint: [],
-  whatIf: { extraHours: 0, missedDays: 0 },
   timer: null, // { startedAtMs, date, timeIn, breakMinutes }
   timerInterval: null,
   alarmTickerInterval: null,
@@ -127,10 +103,56 @@ const state = {
   isStandalone: false,
   showIosGuide: false,
   confirmDialog: null,
-  reminderNotifiedDate: null
+  presetEntryDate: null,
+  presetTimeIn: null,
+  presetTimeOut: null,
+  presetBreak: null
 };
 
 const rootEl = document.getElementById('app');
+
+function iconSvg(name, size = 20) {
+  const s = Number(size) || 20;
+  const attrs = `width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"`;
+  if (name === 'home') {
+    return `<svg ${attrs}><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>`;
+  }
+  if (name === 'journal') {
+    return `<svg ${attrs}><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+  }
+  if (name === 'calendar') {
+    return `<svg ${attrs}><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>`;
+  }
+  if (name === 'alarm') {
+    return `<svg ${attrs}><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M5 3 2 6M22 6l-3-3"/></svg>`;
+  }
+  if (name === 'profile') {
+    return `<svg ${attrs}><circle cx="12" cy="8" r="4"/><path d="M4 20c1.6-3.8 4.8-5.5 8-5.5s6.4 1.7 8 5.5"/></svg>`;
+  }
+  if (name === 'sun') {
+    return `<svg ${attrs}><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+  }
+  if (name === 'moon') {
+    return `<svg ${attrs}><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>`;
+  }
+  if (name === 'book') {
+    return `<svg ${attrs}><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>`;
+  }
+  if (name === 'key') {
+    return `<svg ${attrs}><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.9 12.1 8.6-8.6M16 7l2 2"/></svg>`;
+  }
+  return '';
+}
+
+function getInitials(name) {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return 'OJ';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 /* ============================================================================
  * 2. SAFE DOM, FORMATTING & MODAL HELPERS
@@ -196,7 +218,7 @@ function getEntryJournalText(entry) {
     parts.push(String(entry.learnings).trim());
   }
   if (Array.isArray(entry.tasks) && entry.tasks.length) {
-    parts.push(entry.tasks.map((t) => `• ${t}`).join('\n'));
+    parts.push(entry.tasks.map((t) => `- ${t}`).join('\n'));
   }
   if (entry.problems && String(entry.problems).trim()) {
     parts.push(`Problems: ${String(entry.problems).trim()}`);
@@ -228,15 +250,15 @@ function buildAvatarHtml(profile, sizeClass = 'avatar-md') {
   if (safeImg) {
     return `<img src="${safeImg}" alt="${escapeHtml(profile.display_name || profile.username)}" class="avatar-img ${sizeClass}" referrerpolicy="no-referrer" />`;
   }
-  const emoji = escapeHtml(profile?.avatar_value || '🎓');
-  return `<div class="avatar-emoji ${sizeClass}" aria-hidden="true">${emoji}</div>`;
+  const initials = getInitials(profile?.display_name || profile?.username || 'OJ');
+  return `<div class="avatar-initials ${sizeClass}" aria-hidden="true">${escapeHtml(initials)}</div>`;
 }
 
-function statusBadgeMeta(status) {
-  if (status === 'Completed') return { cls: 'status-emerald', icon: '✓', label: 'Completed' };
-  if (status === 'Ahead') return { cls: 'status-emerald', icon: '↗', label: 'Ahead' };
-  if (status === 'Behind') return { cls: 'status-amber', icon: '!', label: 'Behind' };
-  return { cls: 'status-cobalt', icon: '●', label: 'On Track' };
+function statusTextMeta(status) {
+  if (status === 'Completed') return { cls: 'status-text-good', label: 'Completed' };
+  if (status === 'Ahead') return { cls: 'status-text-good', label: 'Ahead of Schedule' };
+  if (status === 'Behind') return { cls: 'status-text-warn', label: 'Needs Catch-Up' };
+  return { cls: 'status-text-accent', label: 'On Track' };
 }
 
 function defaultSettingsForUser(userId) {
@@ -267,8 +289,8 @@ function defaultProfileForUser(userId, username, displayName) {
     id: userId,
     username,
     display_name: displayName || username,
-    avatar_type: 'emoji',
-    avatar_value: '🎓',
+    avatar_type: 'initials',
+    avatar_value: getInitials(displayName || username),
     school_course: '',
     company: '',
     supervisor_name: '',
@@ -293,41 +315,41 @@ function defaultProfileForUser(userId, username, displayName) {
  * Loads active user's local records from IndexedDB and recalculates profile summary.
  */
 async function loadUserWorkspace(userId) {
-  const [profile, settings, alarms, allEntries, allTodos, allContacts, timer] = await Promise.all([
+  const [profile, settings, alarms, allEntries, timer] = await Promise.all([
     kvGet(`profile:${userId}`, null),
     kvGet(`settings:${userId}`, null),
     kvGet(`alarms:${userId}`, null),
     dbGetAll('entries'),
-    dbGetAll('todos'),
-    dbGetAll('contacts'),
     kvGet(`timer:${userId}`, null)
   ]);
 
   state.profile = profile || defaultProfileForUser(userId, 'student', 'Student');
-  state.settings = settings || defaultSettingsForUser(userId);
-  state.alarms = { ...defaultAlarmsForUser(userId), ...(alarms || {}) };
+  const loadedSettings = settings || defaultSettingsForUser(userId);
+  state.settings = {
+    ...loadedSettings,
+    pin_hash: null,
+    reminder_enabled: false
+  };
+  state.alarms = {
+    ...defaultAlarmsForUser(userId),
+    ...(alarms || {}),
+    working_days_only: false
+  };
   state.entries = allEntries.filter((e) => e.user_id === userId && !e.deleted_at);
-  state.todos = allTodos.filter((t) => t.user_id === userId && !t.deleted_at);
-  state.contacts = allContacts.filter((c) => c.user_id === userId && !c.deleted_at);
   state.timer = timer;
-  state.pinLocked = Boolean(state.settings?.pin_hash);
 
   // If online with Supabase, pull latest, flush queue, and hydrate private photos
   if (getSupabase() && navigator.onLine && state.user?.mode === 'supabase') {
     await flushSyncQueue(true);
     await pullRemoteState(userId);
-    const [p2, s2, e2, t2, c2] = await Promise.all([
+    const [p2, s2, e2] = await Promise.all([
       kvGet(`profile:${userId}`, state.profile),
       kvGet(`settings:${userId}`, state.settings),
-      dbGetAll('entries'),
-      dbGetAll('todos'),
-      dbGetAll('contacts')
+      dbGetAll('entries')
     ]);
     state.profile = p2;
-    state.settings = s2;
+    state.settings = { ...s2, pin_hash: null, reminder_enabled: false };
     state.entries = e2.filter((e) => e.user_id === userId && !e.deleted_at);
-    state.todos = t2.filter((t) => t.user_id === userId && !t.deleted_at);
-    state.contacts = c2.filter((c) => c.user_id === userId && !c.deleted_at);
     state.entries = await hydrateMissingEntryPhotos(state.entries);
   }
 
@@ -339,7 +361,7 @@ async function loadUserWorkspace(userId) {
 }
 
 /**
- * Updates personal summary metrics (hours, days, streak, top skills, badges) in profile.
+ * Updates personal summary metrics (hours, days, streak) in profile.
  */
 async function syncProfileSummaryMetrics(queueCloud = true) {
   if (!state.profile || !state.settings) return;
@@ -365,7 +387,7 @@ async function syncProfileSummaryMetrics(queueCloud = true) {
 }
 
 /* ============================================================================
- * 3. AUTH, USERNAME VALIDATION & PIN LOCK
+ * 3. AUTH & ACCOUNT RECOVERY
  * ============================================================================ */
 
 function normalizeUsername(raw) {
@@ -378,7 +400,7 @@ function normalizeUsername(raw) {
 async function checkUsernameAvailable(username) {
   const clean = normalizeUsername(username);
   if (!/^[a-z0-9_]{3,24}$/.test(clean)) {
-    return { ok: false, reason: 'Use 3–24 lowercase letters, numbers, or underscores.' };
+    return { ok: false, reason: 'Use 3 to 24 lowercase letters, numbers, or underscores.' };
   }
   const localUsers = await dbGetAll('local_users');
   if (localUsers.some((u) => u.username === clean)) {
@@ -452,12 +474,11 @@ async function handleSignUp(formEl) {
       render();
       return;
     } catch (err) {
-      showToast(err.message || 'Could not create cloud account.', 'error');
+      showToast(err.message || 'Could not create account.', 'error');
       return;
     }
   }
 
-  // Offline / Local-only account creation
   const userId = uid();
   const salt = uid();
   const passHash = await hashSecret(password, salt);
@@ -479,7 +500,7 @@ async function handleSignUp(formEl) {
 
   state.user = user;
   await loadUserWorkspace(userId);
-  showToast('Offline account created! You can connect cloud sync anytime.', 'success');
+  showToast('Offline account created! Complete your OJT setup.', 'success');
   render();
 }
 
@@ -512,7 +533,6 @@ async function handleLogin(formEl) {
       render();
       return;
     } catch (err) {
-      // Check local accounts if offline fallback is warranted
       const localMatch = await tryLocalLogin(identifier, password);
       if (localMatch) return;
       showToast(err.message || 'Invalid credentials.', 'error');
@@ -561,7 +581,6 @@ async function handleSignOut() {
   state.alarms = null;
   state.activeAlarmAlert = null;
   state.entries = [];
-  state.pinLocked = false;
   clearInterval(state.timerInterval);
   clearInterval(state.alarmTickerInterval);
   render();
@@ -576,7 +595,7 @@ async function handleCloudPasswordReset(formEl) {
   }
   const sb = getSupabase();
   if (!sb || !navigator.onLine) {
-    showToast('Connect to the internet and configure Supabase to send a cloud reset email.', 'error');
+    showToast('Connect to the internet to send a reset email.', 'error');
     return;
   }
   try {
@@ -586,13 +605,13 @@ async function handleCloudPasswordReset(formEl) {
         p_username: normalizeUsername(identifier)
       });
       if (!resolved) {
-        showToast('No cloud account found with that username.', 'error');
+        showToast('No account found with that username.', 'error');
         return;
       }
       targetEmail = resolved;
     }
     if (targetEmail.endsWith('@students.ojtjournal.local')) {
-      showToast('This username was created without a real email. Reset its password in Supabase Dashboard → Authentication → Users.', 'info');
+      showToast('This username was created without a real email address.', 'info');
       return;
     }
     const { error } = await sb.auth.resetPasswordForEmail(targetEmail, {
@@ -619,7 +638,7 @@ async function handleRecoveryNewPassword(formEl) {
   }
   const sb = getSupabase();
   if (!sb) {
-    showToast('Supabase client is not configured.', 'error');
+    showToast('Unable to reach password recovery service.', 'error');
     return;
   }
   try {
@@ -684,7 +703,6 @@ async function handleLocalPasswordReset(formEl) {
 }
 
 function renderAuthScreen() {
-  const cloudReady = isCloudConfigured();
   const mode = state.authMode;
   const isSignup = mode === 'signup';
   const isReset = mode === 'reset';
@@ -695,10 +713,10 @@ function renderAuthScreen() {
       <div class="auth-shell">
         <div class="auth-card">
           <div class="auth-brand">
-            <div class="auth-logo" aria-hidden="true">🔑</div>
+            <div class="auth-logo" aria-hidden="true">${iconSvg('key', 22)}</div>
             <div>
               <h1>Set New Password</h1>
-              <p class="muted-text">Choose a new password for your cloud account</p>
+              <p class="muted-text">Choose a new password for your account</p>
             </div>
           </div>
           <form id="recovery-password-form" class="stack-md">
@@ -726,21 +744,20 @@ function renderAuthScreen() {
       <div class="auth-shell">
         <div class="auth-card">
           <div class="auth-brand">
-            <div class="auth-logo" aria-hidden="true">🔑</div>
+            <div class="auth-logo" aria-hidden="true">${iconSvg('key', 22)}</div>
             <div>
               <h1>Reset Password</h1>
-              <p class="muted-text">Recover your cloud or offline device account</p>
+              <p class="muted-text">Recover your account on this device</p>
             </div>
           </div>
 
           <form id="cloud-reset-form" class="stack-sm">
-            <strong>Cloud Account (Email Reset)</strong>
+            <strong>Account Email Reset</strong>
             <div class="field">
               <label for="reset-identifier">Username or Email</label>
               <input id="reset-identifier" name="identifier" type="text" placeholder="you@university.edu or username" required />
             </div>
             <button type="submit" class="btn btn-primary btn-full">Send Reset Email</button>
-            <p class="field-hint">Signed up with a username only? Reset your password inside Supabase Dashboard → Authentication → Users.</p>
           </form>
 
           <div class="stack-sm divider-section">
@@ -748,8 +765,8 @@ function renderAuthScreen() {
             <p class="muted-text text-xs">
               ${
                 localList.length
-                  ? `Saved offline usernames on this browser: ${localList.map((u) => `@${escapeHtml(u)}`).join(', ')}`
-                  : 'No offline-only accounts saved on this browser.'
+                  ? `Saved offline usernames on this device: ${localList.map((u) => `@${escapeHtml(u)}`).join(', ')}`
+                  : 'No offline-only accounts saved on this device.'
               }
             </p>
             <form id="local-reset-form" class="stack-sm">
@@ -762,8 +779,7 @@ function renderAuthScreen() {
           </div>
 
           <div class="auth-footer">
-            <button type="button" class="link-btn" data-auth-mode="login">← Back to Log In</button>
-            <button type="button" class="link-btn" id="open-cloud-config-auth">Configure Cloud Sync</button>
+            <button type="button" class="link-btn" data-auth-mode="login">Back to Log In</button>
           </div>
         </div>
       </div>
@@ -774,10 +790,10 @@ function renderAuthScreen() {
     <div class="auth-shell">
       <div class="auth-card">
         <div class="auth-brand">
-          <div class="auth-logo" aria-hidden="true">📘</div>
+          <div class="auth-logo" aria-hidden="true">${iconSvg('book', 22)}</div>
           <div>
             <h1>OJT Digital Journal</h1>
-            <p class="muted-text">Private offline-first training log, quota tracker &amp; OJT reports</p>
+            <p class="muted-text">Private training log, quota tracker &amp; break alarms</p>
           </div>
         </div>
 
@@ -797,7 +813,7 @@ function renderAuthScreen() {
             <div class="field">
               <label for="auth-username">Unique Username</label>
               <input id="auth-username" name="username" type="text" placeholder="e.g. jamie_dev" required pattern="[a-zA-Z0-9_]{3,24}" autocomplete="username" />
-              <span id="username-check-hint" class="field-hint">3–24 characters: letters, numbers, underscores</span>
+              <span id="username-check-hint" class="field-hint">3 to 24 characters: letters, numbers, underscores</span>
             </div>
             <div class="field">
               <label for="auth-email">Email <span class="muted-text">(recommended for password reset)</span></label>
@@ -828,38 +844,10 @@ function renderAuthScreen() {
         </form>
 
         <div class="auth-footer">
-          <div class="sync-note">
-            <span>${cloudReady ? 'Cloud sync configured' : 'Offline-first local storage active'}</span>
-            <button type="button" class="link-btn" id="open-cloud-config-auth">Configure Cloud Sync</button>
-          </div>
+          <span>Private offline-first journal</span>
           <button type="button" class="link-btn" id="toggle-theme-auth">
-            Switch to ${state.theme === 'dark' ? 'Light' : 'Dark'} Mode
+            Switch to ${state.theme === 'dark' ? 'Light' : 'Dark'} Theme
           </button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderPinLockScreen() {
-  return `
-    <div class="auth-shell">
-      <div class="auth-card pin-card">
-        <div class="stack-sm center-text">
-          <div class="auth-logo center-auto" aria-hidden="true">🔒</div>
-          <h2>Journal Locked</h2>
-          <p class="muted-text">Enter your PIN to unlock ${escapeHtml(state.profile?.display_name || 'your journal')}.</p>
-        </div>
-        <form id="pin-unlock-form" class="stack-md">
-          <div class="field">
-            <label for="pin-unlock-input">PIN Code</label>
-            <input id="pin-unlock-input" name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="••••" required autofocus class="pin-input" />
-          </div>
-          <button type="submit" class="btn btn-primary btn-full">Unlock Journal</button>
-        </form>
-        <div class="auth-footer">
-          <button type="button" class="link-btn" id="pin-forgot-btn">Forgot PIN?</button>
-          <button type="button" class="link-btn" id="pin-signout-btn">Switch Account</button>
         </div>
       </div>
     </div>
@@ -872,7 +860,6 @@ function renderPinLockScreen() {
 
 function renderSetupWizard() {
   const s = state.settings;
-  const holidays = Array.isArray(s.holidays) ? s.holidays : [];
 
   return `
     <div class="setup-shell">
@@ -880,7 +867,7 @@ function renderSetupWizard() {
         <div class="stack-xs">
           <p class="kicker">First-time setup</p>
           <h1>Set your OJT schedule &amp; quota</h1>
-          <p class="muted-text">We use this to calculate your daily hours, estimated finish date, and pace alerts.</p>
+          <p class="muted-text">We use this to calculate your daily hours, target progress, and finish estimate.</p>
         </div>
 
         <form id="setup-wizard-form" class="stack-lg">
@@ -924,45 +911,6 @@ function renderSetupWizard() {
             </div>
           </div>
 
-          <div class="field">
-            <label>Working Days</label>
-            <div class="weekday-grid">
-              ${WEEKDAY_LABELS.map(
-                (d) => `
-                <label class="day-check">
-                  <input type="checkbox" name="working_days" value="${d.val}" ${(s.working_days || []).includes(d.val) ? 'checked' : ''} />
-                  <span>${d.short}</span>
-                </label>
-              `
-              ).join('')}
-            </div>
-          </div>
-
-          <div class="field">
-            <label>Holidays / Non-Working Dates (optional)</label>
-            <div class="inline-add-row">
-              <input type="date" id="setup-holiday-date" aria-label="Holiday date" />
-              <input type="text" id="setup-holiday-label" placeholder="Holiday name (e.g. Foundation Day)" aria-label="Holiday label" />
-              <button type="button" class="btn btn-secondary" id="setup-add-holiday-btn">Add</button>
-            </div>
-            <div id="setup-holiday-list" class="chip-list">
-              ${
-                holidays.length === 0
-                  ? `<span class="muted-text text-sm">No holidays added yet.</span>`
-                  : holidays
-                      .map(
-                        (h, idx) => `
-                    <span class="chip">
-                      ${escapeHtml(h.date)}${h.label ? ` · ${escapeHtml(h.label)}` : ''}
-                      <button type="button" class="chip-x" data-remove-holiday="${idx}" aria-label="Remove holiday">×</button>
-                    </span>
-                  `
-                      )
-                      .join('')
-              }
-            </div>
-          </div>
-
           <button type="submit" class="btn btn-primary btn-full">Save Schedule &amp; Open Journal</button>
         </form>
       </div>
@@ -971,37 +919,13 @@ function renderSetupWizard() {
 }
 
 /* ============================================================================
- * 5. DASHBOARD (QUOTA CALCULATOR, WHAT-IF, SVG CHARTS, CLOCK IN/OUT)
+ * 5. HOME (SHIFT TRACKER, QUOTA PROGRESS, RECENT JOURNALS, PHOTOS PDF, CHARTS)
  * ============================================================================ */
 
-function shouldShowDailyReminder() {
-  if (!state.settings?.reminder_enabled) return false;
-  const today = todayISO();
-  if (state.entries.some((e) => e.entry_date === today)) return false;
-  const nowHHMM = currentTimeHHMM();
-  return nowHHMM >= (state.settings.reminder_time || '16:45');
-}
-
 function renderDashboard() {
-  const stats = computeQuotaStats(state.entries, state.settings, state.whatIf);
-  const badgeMeta = statusBadgeMeta(stats.status);
-  const hasSim = Number(state.whatIf.extraHours) > 0 || Number(state.whatIf.missedDays) > 0;
-  const baseStats = hasSim ? computeQuotaStats(state.entries, state.settings, { extraHours: 0, missedDays: 0 }) : stats;
-  const weeklyTarget = round2(stats.dailyHours * ((state.settings?.working_days || [1, 2, 3, 4, 5]).length || 5));
-
-  const reminderBanner = shouldShowDailyReminder()
-    ? `
-      <div class="card reminder-card">
-        <div class="row-between">
-          <div>
-            <strong>Daily log reminder</strong>
-            <p class="muted-text text-sm">You haven't logged today's OJT entry yet.</p>
-          </div>
-          <button type="button" class="btn btn-primary" data-jump-log-today="1">Log Today</button>
-        </div>
-      </div>
-    `
-    : '';
+  const stats = computeQuotaStats(state.entries, state.settings);
+  const statusMeta = statusTextMeta(stats.status);
+  const weeklyTarget = round2(stats.dailyHours * 5);
 
   const timerRunning = Boolean(state.timer);
   const elapsedText = timerRunning ? formatDurationHMS(Date.now() - state.timer.startedAtMs) : '00:00:00';
@@ -1009,7 +933,7 @@ function renderDashboard() {
   const myRecentEntries = state.entries
     .slice()
     .sort((a, b) => (a.created_at || a.entry_date) < (b.created_at || b.entry_date) ? 1 : -1)
-    .slice(0, 8);
+    .slice(0, 6);
 
   const chronoEntries = state.entries
     .slice()
@@ -1020,10 +944,8 @@ function renderDashboard() {
 
   return `
     <div class="page-stack">
-      ${reminderBanner}
-
       <!-- Live Clock In / Clock Out Bar -->
-      <section class="card clock-card">
+      <section class="card">
         <div class="clock-row">
           <div>
             <p class="kicker">Shift tracker</p>
@@ -1031,185 +953,80 @@ function renderDashboard() {
             <p class="muted-text text-sm">
               ${
                 timerRunning
-                  ? `Clocked in at ${escapeHtml(state.timer.timeIn)} on ${escapeHtml(state.timer.date)}`
-                  : `Scheduled shift: ${escapeHtml(formatTimeDisplay(state.settings.time_in))} – ${escapeHtml(formatTimeDisplay(state.settings.time_out))} (${stats.dailyHours}h/day)`
+                  ? `Clocked in at ${escapeHtml(formatTimeDisplay(state.timer.timeIn))} on ${escapeHtml(formatDatePretty(state.timer.date))}`
+                  : `Scheduled shift: ${escapeHtml(formatTimeDisplay(state.settings.time_in))} to ${escapeHtml(formatTimeDisplay(state.settings.time_out))} (${stats.dailyHours}h/day)`
               }
             </p>
-            <div class="meta-line tabular">
-              <span>Built-in alarms:</span>
-              ${
-                state.alarms?.break_enabled
-                  ? `<span>Break ${escapeHtml(formatTimeDisplay(state.alarms.break_time))}</span>`
-                  : `<span class="muted-text">Break off</span>`
-              }
-              <span aria-hidden="true">·</span>
-              ${
-                state.alarms?.lunch_enabled
-                  ? `<span>Lunch ${escapeHtml(formatTimeDisplay(state.alarms.lunch_time))}</span>`
-                  : `<span class="muted-text">Lunch off</span>`
-              }
-              ${
-                state.alarms?.afternoon_enabled
-                  ? `<span aria-hidden="true">·</span><span>Afternoon ${escapeHtml(formatTimeDisplay(state.alarms.afternoon_time))}</span>`
-                  : ''
-              }
-            </div>
           </div>
           <div class="clock-actions">
             ${
               timerRunning
-                ? `<button type="button" class="btn btn-primary" id="clock-out-btn">Clock Out &amp; Fill Journal</button>
+                ? `<button type="button" class="btn btn-primary" id="clock-out-btn">Clock Out &amp; Save Log</button>
                    <button type="button" class="btn btn-ghost" id="clock-cancel-btn">Discard</button>`
-                : `<button type="button" class="btn btn-primary" id="clock-in-btn">Clock In Now</button>
-                   <button type="button" class="btn btn-secondary" data-jump-log-today="1">+ Write Journal</button>`
+                : `<button type="button" class="btn btn-primary" id="clock-in-btn">Clock In Now</button>`
             }
           </div>
         </div>
       </section>
 
-      <!-- Built-In Break & Lunch Alarm Bar -->
-      ${(() => {
-        const nextAlarm = getNextAlarmInfo(state.alarms, state.settings, state.entries);
-        const anyAlarmOn = Boolean(state.alarms?.break_enabled || state.alarms?.lunch_enabled || state.alarms?.afternoon_enabled);
-        const pausedByWorkday = Boolean(anyAlarmOn && state.alarms?.working_days_only && !isTodayWorkingSchedule(state.settings, todayISO()));
-        const armed = isBackgroundKeepAliveActive();
-        return `
-          <section class="card alarm-dashboard-card">
-            <div class="row-between">
-              <div>
-                <p class="kicker">Built-in alarm</p>
-                <div class="alarm-countdown-line tabular" id="next-alarm-countdown">
-                  ${
-                    nextAlarm
-                      ? `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`
-                      : pausedByWorkday
-                      ? 'Paused today because "Only alarm on working days" is enabled.'
-                      : anyAlarmOn
-                      ? 'All scheduled alarms for today have completed.'
-                      : 'No Break or Lunch alarms turned on yet.'
-                  }
-                </div>
-              </div>
-              <div class="row-actions">
-                ${
-                  pausedByWorkday
-                    ? `<button type="button" class="btn btn-primary btn-sm" id="enable-alarms-today-btn">Ring Today Too</button>`
-                    : ''
-                }
-                ${
-                  anyAlarmOn && !isNativeAndroidApp()
-                    ? `<button type="button" class="btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm" id="arm-alarm-btn">
-                         ${armed ? 'Background Armed ✓' : 'Arm Background Alarm'}
-                       </button>`
-                    : anyAlarmOn && isNativeAndroidApp()
-                    ? `<span class="status-tag status-emerald">Android Alarm Armed ✓</span>`
-                    : ''
-                }
-                <button type="button" class="btn btn-secondary btn-sm" data-open-alarms="1">Edit Times</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="test-alarm-btn">Test Ring</button>
-              </div>
-            </div>
-          </section>
-        `;
-      })()}
-
-      <!-- Quota Calculator Hero -->
-      <section class="dashboard-grid">
-        <div class="card quota-hero">
-          <div class="row-between">
-            <div>
-              <p class="kicker">OJT Quota</p>
-              <h2 class="section-title">${escapeHtml(state.profile?.display_name || 'Your Progress')}</h2>
-            </div>
-            <span class="status-tag ${badgeMeta.cls}">
-              <span aria-hidden="true">${badgeMeta.icon}</span>
-              <span>${badgeMeta.label}</span>
-            </span>
-          </div>
-
-          <div class="quota-main">
-            <div class="ring-wrap">${renderProgressRingSvg(stats.percentComplete)}</div>
-            <div class="quota-numbers">
-              <div class="big-stat tabular">${stats.hoursRendered} <span class="muted-text text-base">/ ${stats.requiredHours} hrs</span></div>
-              <div class="progress-track" aria-label="Completion progress">
-                <div class="progress-fill" style="width: ${Math.min(100, stats.percentComplete)}%"></div>
-              </div>
-              <div class="meta-line tabular">
-                <span>${stats.rawHoursRemaining} hrs left</span>
-                <span aria-hidden="true">·</span>
-                <span>${stats.daysRendered} days logged</span>
-                <span aria-hidden="true">·</span>
-                <span>~${stats.estimatedDaysRemaining} workdays left</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="kpi-strip">
-            <div class="kpi-cell">
-              <span class="kpi-label">Est. Finish</span>
-              <strong class="kpi-val tabular">${formatDatePretty(stats.estimatedFinishDate)}</strong>
-            </div>
-            <div class="kpi-cell">
-              <span class="kpi-label">Target End</span>
-              <strong class="kpi-val tabular">${formatDatePretty(stats.targetEndDate)}</strong>
-            </div>
-            <div class="kpi-cell">
-              <span class="kpi-label">Needed / Day</span>
-              <strong class="kpi-val tabular">${stats.hoursNeededPerDay} hrs</strong>
-            </div>
-            <div class="kpi-cell">
-              <span class="kpi-label">Streak / Att.</span>
-              <strong class="kpi-val tabular">${stats.currentStreak}d · ${stats.attendanceRate}%</strong>
-            </div>
-          </div>
-        </div>
-
-        <!-- What-If Simulator -->
-        <div class="card whatif-card">
-          <div class="stack-xs">
-            <p class="kicker">What-if simulator</p>
-            <h3>Test schedule changes</h3>
-            <p class="muted-text text-sm">See how extra overtime or a missed workday affects your finish date.</p>
-          </div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="whatif-extra">Extra Hours (+)</label>
-              <input id="whatif-extra" type="number" min="0" max="500" step="0.5" value="${state.whatIf.extraHours}" />
-            </div>
-            <div class="field">
-              <label for="whatif-missed">Missed Days (+)</label>
-              <input id="whatif-missed" type="number" min="0" max="60" step="1" value="${state.whatIf.missedDays}" />
-            </div>
-          </div>
-          <div class="whatif-result">
-            <div>
-              <span class="muted-text text-sm">Simulated Finish Date</span>
-              <div class="tabular"><strong>${formatDatePretty(stats.estimatedFinishDate)}</strong></div>
-            </div>
-            ${
-              hasSim
-                ? `<div class="muted-text text-sm tabular">Baseline: ${formatDatePretty(baseStats.estimatedFinishDate)}</div>`
-                : `<div class="muted-text text-sm">Adjust values above</div>`
-            }
-          </div>
-          ${hasSim ? `<button type="button" class="btn btn-ghost btn-sm" id="whatif-reset-btn">Reset Simulator</button>` : ''}
-        </div>
-      </section>
-
-      <!-- My Recent Journals (Private) -->
+      <!-- Quota Progress Card -->
       <section class="card">
         <div class="row-between">
           <div>
-            <p class="kicker">Personal logbook</p>
-            <h3>My Journal Entries (${state.entries.length})</h3>
+            <p class="kicker">OJT Quota</p>
+            <h2 class="section-title">${escapeHtml(state.profile?.display_name || 'Your Progress')}</h2>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" data-jump-log-today="1">+ Write Journal</button>
+          <span class="text-sm ${statusMeta.cls}">${statusMeta.label}</span>
+        </div>
+
+        <div class="quota-main">
+          <div class="ring-wrap">${renderProgressRingSvg(stats.percentComplete)}</div>
+          <div class="quota-numbers">
+            <div class="big-stat tabular">${stats.hoursRendered} <span class="muted-text text-base">/ ${stats.requiredHours} hrs</span></div>
+            <div class="progress-track" aria-label="Completion progress">
+              <div class="progress-fill" style="width: ${Math.min(100, stats.percentComplete)}%"></div>
+            </div>
+            <div class="meta-line tabular">
+              <span>${stats.rawHoursRemaining} hrs left</span>
+              <span aria-hidden="true">·</span>
+              <span>${stats.daysRendered} days logged</span>
+              <span aria-hidden="true">·</span>
+              <span>~${stats.estimatedDaysRemaining} workdays left</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <span class="kpi-label">Est. Finish</span>
+            <strong class="kpi-val tabular">${formatDatePretty(stats.estimatedFinishDate)}</strong>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Target End</span>
+            <strong class="kpi-val tabular">${formatDatePretty(stats.targetEndDate)}</strong>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Needed / Day</span>
+            <strong class="kpi-val tabular">${stats.hoursNeededPerDay} hrs</strong>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Streak / Att.</span>
+            <strong class="kpi-val tabular">${stats.currentStreak}d · ${stats.attendanceRate}%</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Recent Journals (Private) -->
+      <section class="card">
+        <div>
+          <p class="kicker">Personal logbook</p>
+          <h3>Recent Journals (${state.entries.length})</h3>
         </div>
         ${
           myRecentEntries.length === 0
             ? `<div class="empty-state">
                  <strong>No journal entries yet</strong>
-                 <p class="muted-text text-sm">Write your first OJT experience to track your hours and reflections.</p>
+                 <p class="muted-text text-sm">Open the Journal tab to record your daily OJT hours and notes.</p>
                </div>`
             : `<div class="journal-feed-list">
                  ${myRecentEntries
@@ -1225,7 +1042,7 @@ function renderDashboard() {
                                <span aria-hidden="true">·</span>
                                <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
                              </div>
-                             <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
+                             <div class="muted-text text-xs">Saved: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
                            </div>
                            <div class="row-actions">
                              <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
@@ -1251,8 +1068,8 @@ function renderDashboard() {
             <p class="muted-text text-sm">Ready-to-print sheet showing only OJT dates and attached pictures.</p>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="download-photos-pdf-btn">Download PDF File</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="print-photos-pdf-btn">Print / Save PDF</button>
+            <button type="button" class="btn btn-primary btn-sm" id="download-photos-pdf-btn">Download PDF</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="print-photos-pdf-btn">Print</button>
           </div>
         </div>
 
@@ -1269,7 +1086,7 @@ function renderDashboard() {
           photoDocEntries.length === 0
             ? `<div class="empty-state no-print">
                  <strong>${state.photoDocOnlyWithImages ? 'No OJT dates have attached pictures yet' : 'No OJT dates logged yet'}</strong>
-                 <p class="muted-text text-sm">Attach a picture when logging your OJT day to include it in your printable PDF sheet.</p>
+                 <p class="muted-text text-sm">Attach a picture in the Journal tab to include it in your printable PDF sheet.</p>
                </div>`
             : `<div class="photo-doc-grid">
                  ${photoDocEntries
@@ -1317,37 +1134,12 @@ function renderDashboard() {
           <div class="chart-box">${renderCumulativeLineChartSvg(stats.cumulativeSeries, stats.requiredHours)}</div>
         </div>
       </section>
-
-      <!-- Achievements / Badges & Quick Shortcuts -->
-      <section class="card">
-        <div class="row-between">
-          <div>
-            <p class="kicker">Milestones</p>
-            <h3>Achievements (${stats.earnedBadgeIds.length}/${BADGE_CATALOG.length})</h3>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" data-open-reports="1">Open Reports &amp; Export</button>
-        </div>
-        <div class="badge-grid">
-          ${BADGE_CATALOG.map((b) => {
-            const earned = stats.earnedBadgeIds.includes(b.id);
-            return `
-              <div class="badge-tile ${earned ? 'earned' : 'locked'}">
-                <span class="badge-icon" aria-hidden="true">${b.icon}</span>
-                <div>
-                  <strong>${escapeHtml(b.title)}</strong>
-                  <p class="muted-text text-xs">${escapeHtml(b.desc)}</p>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      </section>
     </div>
   `;
 }
 
 /* ============================================================================
- * 6. DAILY ENTRY FORM, PHOTO PROOF, SEARCH & ENTRY LIST
+ * 6. JOURNAL (DAILY ENTRY FORM, PHOTO PROOF, SEARCH & HISTORY)
  * ============================================================================ */
 
 function captureEntryFormDraft() {
@@ -1361,8 +1153,6 @@ function captureEntryFormDraft() {
     time_out: String(fd.get('time_out') || ''),
     break_minutes: Number(fd.get('break_minutes') ?? 60),
     learnings: String(fd.get('learnings') || ''),
-    mood: String(fd.get('mood') || '😊'),
-    energy: Number(fd.get('energy') || 3),
     supervisor_remarks: String(fd.get('supervisor_remarks') || '')
   };
 }
@@ -1394,12 +1184,9 @@ function renderLogTab() {
   const formBreak = df?.break_minutes ?? state.presetBreak ?? editing?.break_minutes ?? s.lunch_minutes ?? 60;
   const formAttendance = df?.attendance_type || editing?.attendance_type || 'Present';
   const formJournal = df ? df.learnings : getEntryJournalText(editing);
-  const formMood = df ? df.mood : (editing?.mood || '😊');
-  const formEnergy = df ? df.energy : (editing?.energy || 3);
   const formRemarks = df ? df.supervisor_remarks : (editing?.supervisor_remarks || '');
   const preview = computeHoursBreakdown(formTimeIn, formTimeOut, formBreak, scheduledDaily, formAttendance);
 
-  // Filter past entries
   const q = state.logFilters.q.trim().toLowerCase();
   const filtered = state.entries
     .filter((e) => {
@@ -1424,7 +1211,7 @@ function renderLogTab() {
         <div class="row-between">
           <div>
             <p class="kicker">${editing ? 'Editing journal' : 'Daily journal'}</p>
-            <h2>${editing ? `Update ${formatDatePretty(editing.entry_date)}` : 'New Journal Entry'}</h2>
+            <h2>${editing ? `Update ${formatDatePretty(editing.entry_date)}` : 'Write Journal Entry'}</h2>
           </div>
           ${editing ? `<button type="button" class="btn btn-ghost btn-sm" id="cancel-edit-entry-btn">Cancel Edit</button>` : ''}
         </div>
@@ -1479,29 +1266,8 @@ function renderLogTab() {
               name="learnings"
               class="notepad-textarea"
               rows="12"
-              placeholder="Write freely about your OJT day — what you did, tools you used, challenges, and what you learned..."
+              placeholder="Write freely about your OJT day — what you did, tools you used, and what you learned..."
             >${escapeHtml(formJournal)}</textarea>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label>Mood</label>
-              <div class="mood-row">
-                ${MOODS.map(
-                  (m) => `
-                  <label class="mood-opt">
-                    <input type="radio" name="mood" value="${m}" ${formMood === m ? 'checked' : ''} />
-                    <span>${m}</span>
-                  </label>
-                `
-                ).join('')}
-              </div>
-            </div>
-            <div class="field">
-              <label for="entry-energy">Energy Level (1–5)</label>
-              <input id="entry-energy" name="energy" type="range" min="1" max="5" value="${formEnergy}" />
-              <div class="range-labels muted-text text-xs"><span>Low</span><span>Medium</span><span>High</span></div>
-            </div>
           </div>
 
           <div class="field">
@@ -1519,7 +1285,7 @@ function renderLogTab() {
                      <button type="button" class="btn btn-ghost btn-sm" id="remove-draft-photo">Remove Photo</button>
                    </div>`
                 : !state.draftPhotoRemoved && editing?.photo_path
-                ? `<p class="muted-text text-xs">Private photo synced in cloud (${escapeHtml(editing.photo_path)})</p>`
+                ? `<p class="muted-text text-xs">Private photo synced (${escapeHtml(editing.photo_path)})</p>`
                 : ''
             }
           </div>
@@ -1531,11 +1297,9 @@ function renderLogTab() {
       <!-- Past Entries Search & Feed -->
       <section class="card">
         <div class="stack-sm">
-          <div class="row-between">
-            <div>
-              <p class="kicker">History</p>
-              <h2>Saved Journals (${state.entries.length})</h2>
-            </div>
+          <div>
+            <p class="kicker">History</p>
+            <h2>Saved Journals (${state.entries.length})</h2>
           </div>
 
           <div class="filter-bar filter-bar-2">
@@ -1554,7 +1318,7 @@ function renderLogTab() {
             filtered.length === 0
               ? `<div class="empty-state">
                    <strong>No matching journal entries</strong>
-                   <p class="muted-text text-sm">Write your first OJT journal on the notepad or adjust your search filter.</p>
+                   <p class="muted-text text-sm">Write your OJT journal using the form or adjust your search filter.</p>
                  </div>`
               : filtered
                   .map((e) => {
@@ -1570,10 +1334,8 @@ function renderLogTab() {
                           <span>${formatTimeDisplay(e.time_in)} – ${formatTimeDisplay(e.time_out)} (${e.hours_worked}h)</span>
                           ${e.overtime_hours > 0 ? `<span aria-hidden="true">·</span><span>+${e.overtime_hours}h OT</span>` : ''}
                           ${e.undertime_hours > 0 ? `<span aria-hidden="true">·</span><span>-${e.undertime_hours}h UT</span>` : ''}
-                          <span aria-hidden="true">·</span>
-                          <span>${escapeHtml(e.mood || '😊')}</span>
                         </div>
-                        <div class="muted-text text-xs">Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
+                        <div class="muted-text text-xs">Saved: ${escapeHtml(formatCreatedDateTime(e.created_at))}</div>
                       </div>
                       <div class="row-actions">
                         <button type="button" class="btn btn-ghost btn-sm" data-view-own-entry="${escapeHtml(e.id)}">View</button>
@@ -1597,7 +1359,7 @@ function renderLogTab() {
 }
 
 /* ============================================================================
- * 7. CALENDAR VIEW & DAY INSPECTOR SHEET
+ * 7. CALENDAR VIEW & DAY DETAILS SHEET
  * ============================================================================ */
 
 function renderCalendarTab() {
@@ -1608,7 +1370,6 @@ function renderCalendarTab() {
   const monthTitle = firstDay.toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
 
   const entryByDate = new Map(state.entries.map((e) => [e.entry_date, e]));
-  const holidaySet = new Map((state.settings?.holidays || []).map((h) => [h.date, h.label || 'Holiday']));
   const today = todayISO();
 
   const cells = [];
@@ -1618,7 +1379,6 @@ function renderCalendarTab() {
   for (let d = 1; d <= daysInMonth; d++) {
     const iso = `${yr}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const entry = entryByDate.get(iso);
-    const holidayLabel = holidaySet.get(iso);
     let tone = '';
     let sub = '';
     if (entry) {
@@ -1628,9 +1388,6 @@ function renderCalendarTab() {
       else if (entry.attendance_type === 'Half-day') tone = 'cal-half';
       else if (entry.attendance_type === 'Absent') tone = 'cal-absent';
       else if (entry.attendance_type === 'Holiday') tone = 'cal-holiday';
-    } else if (holidayLabel) {
-      tone = 'cal-holiday';
-      sub = 'Hol';
     }
     cells.push(`
       <button type="button" class="cal-cell ${tone} ${iso === today ? 'today' : ''}" data-cal-date="${iso}">
@@ -1649,9 +1406,9 @@ function renderCalendarTab() {
             <h2>${escapeHtml(monthTitle)}</h2>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="cal-prev-btn" aria-label="Previous month">‹ Prev</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="cal-prev-btn" aria-label="Previous month">Prev</button>
             <button type="button" class="btn btn-ghost btn-sm" id="cal-today-btn">Today</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="cal-next-btn" aria-label="Next month">Next ›</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="cal-next-btn" aria-label="Next month">Next</button>
           </div>
         </div>
 
@@ -1675,7 +1432,154 @@ function renderCalendarTab() {
 }
 
 /* ============================================================================
- * 8. EXTRAS (WEEKLY SUMMARY, SKILLS, TO-DO, CONTACTS, FINAL REPORT, EXPORT)
+ * 8. ALARMS (DEDICATED BREAK & LUNCH ALARM PAGE)
+ * ============================================================================ */
+
+function renderAlarmsTab() {
+  const al = state.alarms || defaultAlarmsForUser(state.user?.id);
+  const s = state.settings;
+  const notifState = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+  const nextAlarm = getNextAlarmInfo(al, s, state.entries);
+  const anyAlarmOn = Boolean(al.break_enabled || al.lunch_enabled || al.afternoon_enabled);
+  const armed = isBackgroundKeepAliveActive();
+
+  return `
+    <div class="page-stack">
+      <section class="card">
+        <div class="row-between">
+          <div>
+            <p class="kicker">Next scheduled alarm</p>
+            <div class="alarm-countdown-line tabular" id="next-alarm-countdown">
+              ${
+                nextAlarm
+                  ? `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`
+                  : anyAlarmOn
+                  ? 'All scheduled alarms for today have completed.'
+                  : 'Turn on a Break or Lunch alarm below.'
+              }
+            </div>
+          </div>
+          <div class="row-actions">
+            ${
+              anyAlarmOn && !isNativeAndroidApp()
+                ? `<button type="button" class="btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm" id="arm-alarm-btn">
+                     ${armed ? 'Background Armed' : 'Arm Background Alarm'}
+                   </button>`
+                : anyAlarmOn && isNativeAndroidApp()
+                ? `<span class="text-sm status-text-good">Android Alarm Armed</span>`
+                : ''
+            }
+            <button type="button" class="btn btn-secondary btn-sm" id="test-alarm-btn">Test Loud Ring</button>
+          </div>
+        </div>
+      </section>
+
+      <form id="alarms-settings-form" class="card stack-md">
+        <div class="row-between">
+          <div>
+            <p class="kicker">Built-in alarms</p>
+            <h2>Break Time &amp; Lunch Break Alarms</h2>
+            <p class="muted-text text-sm">Set exact times for your morning break, lunch break, and afternoon break. Your alarm rings loudly even when you leave the app.</p>
+          </div>
+          ${
+            !isNativeAndroidApp()
+              ? `<span class="text-sm ${notifState === 'granted' ? 'status-text-good' : 'status-text-warn'}">
+                   ${notifState === 'granted' ? 'Notifications Allowed' : notifState === 'denied' ? 'Notifications Blocked' : 'Notifications Off'}
+                 </span>`
+              : `<span class="text-sm status-text-good">Native Exact Alarm Ready</span>`
+          }
+        </div>
+
+        <div class="alarm-rows">
+          <div class="alarm-row">
+            <label class="check-row">
+              <input type="checkbox" name="break_enabled" ${al.break_enabled ? 'checked' : ''} />
+              <span><strong>Morning / Break Time</strong></span>
+            </label>
+            <div class="alarm-inputs">
+              <div class="field">
+                <label for="alarm-break-time">Alarm Time</label>
+                <input id="alarm-break-time" name="break_time" type="time" value="${escapeHtml(al.break_time || '10:00')}" />
+              </div>
+              <div class="field">
+                <label for="alarm-break-mins">Duration (min)</label>
+                <input id="alarm-break-mins" name="break_minutes" type="number" min="1" max="120" value="${escapeHtml(al.break_minutes ?? 15)}" />
+              </div>
+            </div>
+          </div>
+
+          <div class="alarm-row">
+            <label class="check-row">
+              <input type="checkbox" name="lunch_enabled" ${al.lunch_enabled ? 'checked' : ''} />
+              <span><strong>Lunch Break</strong></span>
+            </label>
+            <div class="alarm-inputs">
+              <div class="field">
+                <label for="alarm-lunch-time">Lunch Alarm Time</label>
+                <input id="alarm-lunch-time" name="lunch_time" type="time" value="${escapeHtml(al.lunch_time || '12:00')}" />
+              </div>
+              <div class="field">
+                <label>Configured Lunch</label>
+                <div class="subcard text-sm tabular">${escapeHtml(s.lunch_minutes ?? 60)} minutes</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="alarm-row">
+            <label class="check-row">
+              <input type="checkbox" name="afternoon_enabled" ${al.afternoon_enabled ? 'checked' : ''} />
+              <span><strong>Afternoon / 2nd Break (optional)</strong></span>
+            </label>
+            <div class="alarm-inputs">
+              <div class="field">
+                <label for="alarm-afternoon-time">Alarm Time</label>
+                <input id="alarm-afternoon-time" name="afternoon_time" type="time" value="${escapeHtml(al.afternoon_time || '15:00')}" />
+              </div>
+              <div class="field">
+                <label for="alarm-afternoon-mins">Duration (min)</label>
+                <input id="alarm-afternoon-mins" name="afternoon_minutes" type="number" min="1" max="120" value="${escapeHtml(al.afternoon_minutes ?? 15)}" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="alarm-tone">Alarm Ringtone</label>
+            <select id="alarm-tone" name="sound_tone">
+              <option value="loud_ring" ${(al.sound_tone || 'loud_ring') === 'loud_ring' ? 'selected' : ''}>Loud Alarm Ring (Noisy Bell)</option>
+              <option value="digital" ${al.sound_tone === 'digital' ? 'selected' : ''}>Loud Digital Beep</option>
+              <option value="classic" ${al.sound_tone === 'classic' ? 'selected' : ''}>Classic Dual Bell</option>
+              <option value="chime" ${al.sound_tone === 'chime' ? 'selected' : ''}>Gentle Chime</option>
+            </select>
+          </div>
+          <div class="stack-xs">
+            <label class="check-row">
+              <input type="checkbox" name="sound_enabled" ${al.sound_enabled !== false ? 'checked' : ''} />
+              <span>Play loud alarm &amp; vibrate when ringing</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" name="keep_alive" ${al.keep_alive !== false ? 'checked' : ''} />
+              <span>Keep alarm persistent in background</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row-actions">
+          <button type="submit" class="btn btn-primary">Save &amp; Arm Alarms</button>
+          ${
+            !isNativeAndroidApp()
+              ? `<button type="button" class="btn btn-secondary" id="enable-browser-notif-btn">Allow Notifications</button>`
+              : ''
+          }
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+/* ============================================================================
+ * 9. PROFILE, SCHEDULE, REPORTS & BACKUP
  * ============================================================================ */
 
 function generateWeeklySummaryData() {
@@ -1707,6 +1611,7 @@ function renderReportsSection() {
   const stats = computeQuotaStats(state.entries, state.settings);
   const weekly = generateWeeklySummaryData();
   const chronological = state.entries.slice().sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1));
+  const installBtn = renderPwaInstallButton(true);
 
   return `
     <div class="stack-lg">
@@ -1789,121 +1694,38 @@ function renderReportsSection() {
           }
         </div>
       </div>
-    </div>
-  `;
-}
 
-function renderExtrasSection() {
-  const todos = state.todos.slice().sort((a, b) => Number(a.done) - Number(b.done) || (a.due_date || '9999') .localeCompare(b.due_date || '9999'));
-  const contacts = state.contacts.slice().sort((a, b) => a.name.localeCompare(b.name));
-
-  return `
-    <div class="dashboard-grid">
-      <!-- To-Do List -->
-      <div class="card">
-        <p class="kicker">Tasks</p>
-        <h3>OJT To-Do List</h3>
-        <form id="todo-form" class="stack-sm">
-          <input name="title" type="text" placeholder="e.g. Submit weekly DTR for signature" required />
-          <div class="grid-2">
-            <select name="priority" aria-label="Priority">
-              <option value="High">High Priority</option>
-              <option value="Medium" selected>Medium Priority</option>
-              <option value="Low">Low Priority</option>
-            </select>
-            <input name="due_date" type="date" aria-label="Due date" />
-          </div>
-          <button type="submit" class="btn btn-secondary btn-sm">Add To-Do</button>
-        </form>
-        <div class="todo-list">
-          ${
-            todos.length === 0
-              ? `<p class="muted-text text-sm">No tasks in your OJT checklist.</p>`
-              : todos
-                  .map(
-                    (t) => `
-                  <div class="todo-row ${t.done ? 'done' : ''}">
-                    <label class="todo-check">
-                      <input type="checkbox" data-toggle-todo="${escapeHtml(t.id)}" ${t.done ? 'checked' : ''} />
-                      <span>${escapeHtml(t.title)}</span>
-                    </label>
-                    <div class="row-actions">
-                      <span class="muted-text text-xs">${escapeHtml(t.priority)}${t.due_date ? ` · ${escapeHtml(t.due_date)}` : ''}</span>
-                      <button type="button" class="chip-x" data-delete-todo="${escapeHtml(t.id)}" aria-label="Delete task">×</button>
-                    </div>
-                  </div>
-                `
-                  )
-                  .join('')
-          }
+      <!-- Local Backup & App Install -->
+      <div class="card stack-md">
+        <div>
+          <p class="kicker">Portability</p>
+          <h3>Backup &amp; Restore</h3>
+          <p class="muted-text text-sm">Save a full copy of your OJT records to your phone or restore from an existing backup file.</p>
         </div>
-      </div>
-
-      <!-- Contacts -->
-      <div class="card">
-        <p class="kicker">Directory</p>
-        <h3>Supervisors &amp; Colleagues</h3>
-        <form id="contact-form" class="stack-sm">
-          <div class="grid-2">
-            <input name="name" type="text" placeholder="Full Name" required />
-            <input name="role" type="text" placeholder="Role (e.g. Supervisor)" />
-          </div>
-          <div class="grid-2">
-            <input name="email" type="email" placeholder="Email" />
-            <input name="phone" type="tel" placeholder="Phone" />
-          </div>
-          <input name="notes" type="text" placeholder="Department or notes" />
-          <button type="submit" class="btn btn-secondary btn-sm">Save Contact</button>
-        </form>
-        <div class="contact-list">
-          ${
-            contacts.length === 0
-              ? `<p class="muted-text text-sm">Add your supervisor and teammates for quick offline access.</p>`
-              : contacts
-                  .map(
-                    (c) => `
-                  <div class="contact-row">
-                    <div>
-                      <strong>${escapeHtml(c.name)}</strong>
-                      <div class="meta-line">
-                        <span>${escapeHtml(c.role || 'Colleague')}</span>
-                        ${c.email ? `<span aria-hidden="true">·</span><span>${escapeHtml(c.email)}</span>` : ''}
-                        ${c.phone ? `<span aria-hidden="true">·</span><span>${escapeHtml(c.phone)}</span>` : ''}
-                      </div>
-                      ${c.notes ? `<p class="muted-text text-xs">${escapeHtml(c.notes)}</p>` : ''}
-                    </div>
-                    <button type="button" class="chip-x" data-delete-contact="${escapeHtml(c.id)}" aria-label="Delete contact">×</button>
-                  </div>
-                `
-                  )
-                  .join('')
-          }
+        <div class="row-actions">
+          <button type="button" class="btn btn-secondary" id="export-json-btn">Download Backup (.json)</button>
+          <label class="btn btn-secondary" style="cursor:pointer;">
+            Restore Backup
+            <input id="import-json-input" type="file" accept="application/json,.json" hidden />
+          </label>
+          ${installBtn}
         </div>
       </div>
     </div>
   `;
 }
-
-/* ============================================================================
- * 9. PROFILE, SECURITY, CLOUD SYNC & PWA INSTALL PROMPT
- * ============================================================================ */
 
 function renderSettingsTab() {
   const p = state.profile;
   const s = state.settings;
-  const cfg = getSupabaseConfig();
-  const sync = getSyncState();
-  const sub = state.settingsSubTab;
-  const holidays = Array.isArray(s.holidays) ? s.holidays : [];
+  const sub = state.settingsSubTab === 'reports' ? 'reports' : 'profile';
+  const hasPhotoAvatar = p?.avatar_type === 'image' && Boolean(safeImageSrc(p.avatar_value));
 
   return `
     <div class="page-stack">
       <div class="segmented subtabs" role="tablist">
-        <button type="button" class="seg-btn ${sub === 'profile' ? 'active' : ''}" data-settings-sub="profile">Profile &amp; Security</button>
-        <button type="button" class="seg-btn ${sub === 'schedule' ? 'active' : ''}" data-settings-sub="schedule">Schedule</button>
-        <button type="button" class="seg-btn ${sub === 'reports' ? 'active' : ''}" data-settings-sub="reports">Reports &amp; Export</button>
-        <button type="button" class="seg-btn ${sub === 'extras' ? 'active' : ''}" data-settings-sub="extras">To-Do &amp; Contacts</button>
-        <button type="button" class="seg-btn ${sub === 'cloud' ? 'active' : ''}" data-settings-sub="cloud">Cloud Sync &amp; App</button>
+        <button type="button" class="seg-btn ${sub === 'profile' ? 'active' : ''}" data-settings-sub="profile">Profile &amp; Schedule</button>
+        <button type="button" class="seg-btn ${sub === 'reports' ? 'active' : ''}" data-settings-sub="reports">Reports &amp; Backup</button>
       </div>
 
       ${
@@ -1919,16 +1741,22 @@ function renderSettingsTab() {
                   <p class="muted-text text-sm">@${escapeHtml(p.username)}</p>
                 </div>
               </div>
+              <button type="button" class="btn btn-ghost btn-sm danger-text" id="signout-btn">Sign Out</button>
             </div>
 
             <div class="field">
-              <label>Avatar (Emoji or Compressed Photo)</label>
-              <div class="emoji-picker">
-                ${AVATAR_EMOJIS.map(
-                  (em) => `<button type="button" class="emoji-btn ${p.avatar_type === 'emoji' && p.avatar_value === em ? 'active' : ''}" data-pick-emoji="${em}">${em}</button>`
-                ).join('')}
+              <label>Profile Photo</label>
+              <div class="row-actions">
+                <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                  Upload Photo
+                  <input id="avatar-file-input" type="file" accept="image/*" hidden />
+                </label>
+                ${
+                  hasPhotoAvatar
+                    ? `<button type="button" class="btn btn-ghost btn-sm" id="reset-avatar-initials-btn">Use Initials</button>`
+                    : ''
+                }
               </div>
-              <input id="avatar-file-input" type="file" accept="image/*" aria-label="Upload avatar photo" />
             </div>
 
             <div class="grid-2">
@@ -1961,130 +1789,11 @@ function renderSettingsTab() {
             <button type="submit" class="btn btn-primary">Save Profile</button>
           </form>
 
-          <div class="stack-md">
-            <div class="card stack-sm">
-              <h3>Private Journal &amp; PIN Lock</h3>
-              <p class="muted-text text-sm">Your journals, photos, and OJT records are strictly private to your account.</p>
-              <form id="pin-set-form" class="inline-add-row">
-                <input name="new_pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="${s.pin_hash ? 'New PIN to replace' : 'Set 4–8 digit PIN'}" />
-                <button type="submit" class="btn btn-secondary">Set PIN</button>
-              </form>
-              <div class="row-actions">
-                ${s.pin_hash ? `<button type="button" class="btn btn-ghost btn-sm" id="remove-pin-btn">Remove PIN</button>` : ''}
-                ${s.pin_hash ? `<button type="button" class="btn btn-ghost btn-sm" id="lock-now-btn">Lock Now</button>` : ''}
-                <button type="button" class="btn btn-ghost btn-sm danger-text" id="signout-btn">Sign Out</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      `
-          : sub === 'schedule'
-          ? (() => {
-              const al = state.alarms || defaultAlarmsForUser(state.user?.id);
-              const notifState = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
-              return `
-        <div class="stack-lg">
-          <form id="alarms-settings-form" class="card stack-md">
-            <div class="row-between">
-              <div>
-                <p class="kicker">Background Alerts</p>
-                <h3>Break Time &amp; Lunch Break Alarms</h3>
-                <p class="muted-text text-sm">Set custom alarm times for your breaks and lunch. Allow notifications so your device rings/alerts even when you switch to another website or minimize the app.</p>
-              </div>
-              <span class="status-tag ${notifState === 'granted' ? 'status-emerald' : 'status-amber'}">
-                ${notifState === 'granted' ? 'Notifications Allowed ✓' : notifState === 'denied' ? 'Blocked in Browser' : 'Notifications Off'}
-              </span>
-            </div>
-
-            <div class="alarm-rows">
-              <div class="alarm-row">
-                <label class="check-row">
-                  <input type="checkbox" name="break_enabled" ${al.break_enabled ? 'checked' : ''} />
-                  <span><strong>Morning / Break Time</strong></span>
-                </label>
-                <div class="alarm-inputs">
-                  <div class="field">
-                    <label for="alarm-break-time">Alarm Time</label>
-                    <input id="alarm-break-time" name="break_time" type="time" value="${escapeHtml(al.break_time || '10:00')}" />
-                  </div>
-                  <div class="field">
-                    <label for="alarm-break-mins">Duration (min)</label>
-                    <input id="alarm-break-mins" name="break_minutes" type="number" min="1" max="120" value="${escapeHtml(al.break_minutes ?? 15)}" />
-                  </div>
-                </div>
-              </div>
-
-              <div class="alarm-row">
-                <label class="check-row">
-                  <input type="checkbox" name="lunch_enabled" ${al.lunch_enabled ? 'checked' : ''} />
-                  <span><strong>Lunch Break</strong></span>
-                </label>
-                <div class="alarm-inputs">
-                  <div class="field">
-                    <label for="alarm-lunch-time">Lunch Alarm Time</label>
-                    <input id="alarm-lunch-time" name="lunch_time" type="time" value="${escapeHtml(al.lunch_time || '12:00')}" />
-                  </div>
-                  <div class="field">
-                    <label>Configured Lunch</label>
-                    <div class="subcard text-sm tabular">${escapeHtml(s.lunch_minutes ?? 60)} minutes</div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="alarm-row">
-                <label class="check-row">
-                  <input type="checkbox" name="afternoon_enabled" ${al.afternoon_enabled ? 'checked' : ''} />
-                  <span><strong>Afternoon / 2nd Break (optional)</strong></span>
-                </label>
-                <div class="alarm-inputs">
-                  <div class="field">
-                    <label for="alarm-afternoon-time">Alarm Time</label>
-                    <input id="alarm-afternoon-time" name="afternoon_time" type="time" value="${escapeHtml(al.afternoon_time || '15:00')}" />
-                  </div>
-                  <div class="field">
-                    <label for="alarm-afternoon-mins">Duration (min)</label>
-                    <input id="alarm-afternoon-mins" name="afternoon_minutes" type="number" min="1" max="120" value="${escapeHtml(al.afternoon_minutes ?? 15)}" />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="grid-2">
-              <div class="field">
-                <label for="alarm-tone">Alarm Ringtone</label>
-                <select id="alarm-tone" name="sound_tone">
-                  <option value="loud_ring" ${(al.sound_tone || 'loud_ring') === 'loud_ring' ? 'selected' : ''}>Loud Alarm Ring (Noisy Bell)</option>
-                  <option value="digital" ${al.sound_tone === 'digital' ? 'selected' : ''}>Loud Digital Beep</option>
-                  <option value="classic" ${al.sound_tone === 'classic' ? 'selected' : ''}>Classic Dual Bell</option>
-                  <option value="chime" ${al.sound_tone === 'chime' ? 'selected' : ''}>Gentle Chime</option>
-                </select>
-              </div>
-              <div class="stack-xs">
-                <label class="check-row">
-                  <input type="checkbox" name="working_days_only" ${al.working_days_only === true ? 'checked' : ''} />
-                  <span>Only alarm on working days</span>
-                </label>
-                <label class="check-row">
-                  <input type="checkbox" name="sound_enabled" ${al.sound_enabled !== false ? 'checked' : ''} />
-                  <span>Play loud alarm &amp; vibrate when ringing</span>
-                </label>
-                <label class="check-row">
-                  <input type="checkbox" name="keep_alive" ${al.keep_alive !== false ? 'checked' : ''} />
-                  <span>Keep app persistent in background (auto-arms on tap)</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="row-actions">
-              <button type="submit" class="btn btn-primary">Save &amp; Arm Built-In Alarms</button>
-              <button type="button" class="btn btn-secondary" id="enable-browser-notif-btn">Allow Alarm Notifications</button>
-              <button type="button" class="btn btn-secondary" id="test-alarm-btn">Test Loud Ring</button>
-            </div>
-            <p class="field-hint">Built-in alarms ring loudly and continuously (up to 5 minutes until dismissed or snoozed) with vibration and notifications while you use other websites or apps. Keep this tab open or minimized in the background.</p>
-          </form>
-
           <form id="schedule-settings-form" class="card stack-md">
-            <h3>OJT Schedule &amp; Reminders</h3>
+            <div>
+              <p class="kicker">Shift target</p>
+              <h3>OJT Schedule &amp; Quota</h3>
+            </div>
             <div class="grid-3">
               <div class="field">
                 <label for="sched-req">Required Hours</label>
@@ -2099,6 +1808,7 @@ function renderSettingsTab() {
                 <input id="sched-end" name="target_end_date" type="date" value="${escapeHtml(s.target_end_date || '')}" />
               </div>
             </div>
+
             <div class="grid-3">
               <div class="field">
                 <label for="sched-in">Time In</label>
@@ -2114,100 +1824,11 @@ function renderSettingsTab() {
               </div>
             </div>
 
-            <div class="field">
-              <label>Working Days</label>
-              <div class="weekday-grid">
-                ${WEEKDAY_LABELS.map(
-                  (d) => `
-                  <label class="day-check">
-                    <input type="checkbox" name="working_days" value="${d.val}" ${(s.working_days || []).includes(d.val) ? 'checked' : ''} />
-                    <span>${d.short}</span>
-                  </label>
-                `
-                ).join('')}
-              </div>
-            </div>
-
-            <div class="field">
-              <label>Holidays / Non-Working Dates</label>
-              <div class="inline-add-row">
-                <input type="date" id="sched-holiday-date" />
-                <input type="text" id="sched-holiday-label" placeholder="Holiday label" />
-                <button type="button" class="btn btn-secondary" id="sched-add-holiday-btn">Add</button>
-              </div>
-              <div class="chip-list">
-                ${holidays
-                  .map(
-                    (h, idx) => `
-                  <span class="chip">${escapeHtml(h.date)}${h.label ? ` · ${escapeHtml(h.label)}` : ''} <button type="button" class="chip-x" data-remove-holiday="${idx}" aria-label="Remove holiday">×</button></span>
-                `
-                  )
-                  .join('')}
-              </div>
-            </div>
-
-            <div class="grid-2">
-              <label class="check-row">
-                <input type="checkbox" name="reminder_enabled" ${s.reminder_enabled ? 'checked' : ''} />
-                <span>Daily reminder prompt to log before leaving</span>
-              </label>
-              <div class="field">
-                <label for="sched-reminder-time">Reminder Time</label>
-                <input id="sched-reminder-time" name="reminder_time" type="time" value="${escapeHtml(s.reminder_time || '16:45')}" />
-              </div>
-            </div>
-
-            <div class="row-actions">
-              <button type="submit" class="btn btn-primary">Save Schedule</button>
-            </div>
+            <button type="submit" class="btn btn-primary">Save Schedule</button>
           </form>
-        </div>
-      `;
-            })()
-          : sub === 'reports'
-          ? renderReportsSection()
-          : sub === 'extras'
-          ? renderExtrasSection()
-          : `
-        <div class="dashboard-grid">
-          <form id="cloud-config-form" class="card stack-md">
-            <div>
-              <p class="kicker">Supabase backend</p>
-              <h3>Cloud Sync Configuration</h3>
-              <p class="muted-text text-sm">Paste your Supabase Project URL and public Anon Key to enable private multi-device backup &amp; sync.</p>
-            </div>
-            <div class="field">
-              <label for="cfg-sb-url">Supabase Project URL</label>
-              <input id="cfg-sb-url" name="url" type="url" value="${escapeHtml(cfg.url)}" placeholder="https://your-project.supabase.co" />
-            </div>
-            <div class="field">
-              <label for="cfg-sb-key">Supabase Anon Key</label>
-              <input id="cfg-sb-key" name="anonKey" type="text" value="${escapeHtml(cfg.anonKey)}" placeholder="eyJhbGciOi..." />
-            </div>
-            <div class="row-actions">
-              <button type="submit" class="btn btn-primary">Save &amp; Connect</button>
-              <button type="button" class="btn btn-secondary" id="sync-now-btn">${sync.pendingCount > 0 ? `Sync Now (${sync.pendingCount} pending)` : 'Sync Now'}</button>
-              ${sync.pendingCount > 0 ? `<button type="button" class="btn btn-ghost" id="clear-sync-queue-btn">Clear Queue</button>` : ''}
-            </div>
-            ${sync.lastError ? `<p class="danger-text text-xs">${escapeHtml(sync.lastError)}</p>` : ''}
-          </form>
-
-          <div class="card stack-md">
-            <div>
-              <p class="kicker">Portability &amp; PWA</p>
-              <h3>Backup, Restore &amp; Install</h3>
-            </div>
-            <div class="row-actions">
-              <button type="button" class="btn btn-secondary" id="export-json-btn">Download JSON Backup</button>
-              <label class="btn btn-secondary file-btn">
-                Restore JSON Backup
-                <input id="import-json-input" type="file" accept="application/json,.json" hidden />
-              </label>
-            </div>
-            ${renderPwaInstallButton(true)}
-          </div>
         </div>
       `
+          : renderReportsSection()
       }
     </div>
   `;
@@ -2226,7 +1847,7 @@ function renderPwaInstallButton(expanded = false) {
 }
 
 /* ============================================================================
- * OVERLAYS (CALENDAR DAY SHEET, STUDENT PROFILE MODAL, CONFIRM, IOS GUIDE, CLOUD)
+ * 10. OVERLAYS, MASTER SHELL, LISTENERS & BOOTSTRAP
  * ============================================================================ */
 
 function renderOverlays() {
@@ -2237,7 +1858,6 @@ function renderOverlays() {
   if (state.selectedCalendarDate) {
     const dt = state.selectedCalendarDate;
     const entry = state.entries.find((e) => e.entry_date === dt);
-    const hol = (state.settings?.holidays || []).find((h) => h.date === dt);
     const journalText = getEntryJournalText(entry);
     html += `
       <div class="modal-backdrop" data-close-overlay="cal">
@@ -2273,17 +1893,15 @@ function renderOverlays() {
                      <span aria-hidden="true">·</span>
                      <span>${entry.hours_worked} hrs worked</span>
                      ${entry.break_minutes ? `<span aria-hidden="true">·</span><span>${entry.break_minutes}m break</span>` : ''}
-                     <span aria-hidden="true">·</span>
-                     <span>${escapeHtml(entry.mood || '😊')}</span>
                    </div>
 
                    <div class="muted-text text-xs">
-                     Created: ${escapeHtml(formatCreatedDateTime(entry.created_at))}
+                     Saved: ${escapeHtml(formatCreatedDateTime(entry.created_at))}
                      ${entry.updated_at && entry.updated_at !== entry.created_at ? ` · Updated: ${escapeHtml(formatCreatedDateTime(entry.updated_at))}` : ''}
                    </div>
 
                    <div class="subcard stack-xs">
-                     <span class="kpi-label">What I did &amp; learned (My Journal)</span>
+                     <span class="kpi-label">My Journal</span>
                      <div class="journal-reader-body">${journalText ? escapeHtml(journalText) : '<span class="muted-text">No journal notes written for this day.</span>'}</div>
                    </div>
 
@@ -2296,8 +1914,8 @@ function renderOverlays() {
                    </div>
                  </div>`
               : `<div class="stack-sm">
-                   <p class="muted-text text-sm">${hol ? `Configured holiday: ${escapeHtml(hol.label || 'Non-working day')}` : 'No journal entry recorded for this day.'}</p>
-                   <button type="button" class="btn btn-primary btn-full" data-log-from-cal="${escapeHtml(dt)}">Write Journal for This Day</button>
+                   <p class="muted-text text-sm">No journal entry recorded for this day.</p>
+                   <button type="button" class="btn btn-primary btn-full" data-log-from-cal="${escapeHtml(dt)}">Open Journal for This Date</button>
                  </div>`
           }
         </div>
@@ -2333,7 +1951,7 @@ function renderOverlays() {
             </div>
           </div>
           <div class="muted-text text-xs">
-            Created: ${escapeHtml(formatCreatedDateTime(e.created_at))}
+            Saved: ${escapeHtml(formatCreatedDateTime(e.created_at))}
             ${e.updated_at && e.updated_at !== e.created_at ? ` · Updated: ${escapeHtml(formatCreatedDateTime(e.updated_at))}` : ''}
           </div>
           <div class="subcard stack-xs">
@@ -2377,31 +1995,13 @@ function renderOverlays() {
         </div>
       </div>
     `;
-  } else if (state.showCloudModal) {
-    const cfg = getSupabaseConfig();
-    html += `
-      <div class="modal-backdrop" data-close-overlay="cloud">
-        <div class="modal-card" role="dialog" aria-modal="true">
-          <h3>Configure Cloud Sync</h3>
-          <p class="muted-text text-sm">Paste your Supabase Project URL and Anon Key. Leave blank to stay offline-only.</p>
-          <form id="auth-cloud-form" class="stack-sm">
-            <input name="url" type="url" value="${escapeHtml(cfg.url)}" placeholder="https://your-project.supabase.co" />
-            <input name="anonKey" type="text" value="${escapeHtml(cfg.anonKey)}" placeholder="Supabase Anon Key" />
-            <div class="row-actions">
-              <button type="button" class="btn btn-ghost" data-close-overlay="cloud">Close</button>
-              <button type="submit" class="btn btn-primary">Save</button>
-            </div>
-          </form>
-        </div>
-      </div>
-    `;
   } else if (state.activeAlarmAlert) {
     const a = state.activeAlarmAlert;
     html += `
       <div class="modal-backdrop">
         <div class="modal-card alarm-ringing-card" role="alertdialog" aria-modal="true" aria-label="Alarm ringing">
           <div class="row-gap">
-            <div class="auth-logo" aria-hidden="true">⏰</div>
+            <div class="auth-logo" aria-hidden="true">${iconSvg('alarm', 22)}</div>
             <div>
               <p class="kicker">Scheduled OJT Alarm</p>
               <h3>${escapeHtml(a.title)}</h3>
@@ -2420,35 +2020,6 @@ function renderOverlays() {
   host.innerHTML = html;
 }
 
-/* ============================================================================
- * MASTER SHELL RENDER
- * ============================================================================ */
-
-function renderSyncStatusPill(sync) {
-  let label = 'Local';
-  let cls = 'sync-local';
-  if (sync.mode === 'offline') {
-    label = 'Offline';
-    cls = 'sync-offline';
-  } else if (sync.mode === 'syncing') {
-    label = 'Syncing...';
-    cls = 'sync-syncing';
-  } else if (sync.mode === 'synced') {
-    label = 'Synced';
-    cls = 'sync-synced';
-  } else if (sync.mode === 'error') {
-    label = 'Retry queued';
-    cls = 'sync-offline';
-  }
-  const showPending = sync.pendingCount > 0 && isCloudConfigured() && state.user?.mode === 'supabase';
-  const pending = showPending ? ` · ${sync.pendingCount} pending` : '';
-  return `
-    <button type="button" class="sync-pill ${cls}" id="top-sync-btn" title="Sync status">
-      <span>${label}${pending}</span>
-    </button>
-  `;
-}
-
 function render() {
   if (!rootEl) return;
   document.documentElement.classList.toggle('dark', state.theme === 'dark');
@@ -2459,36 +2030,31 @@ function render() {
     return;
   }
 
-  if (state.pinLocked) {
-    rootEl.innerHTML = renderPinLockScreen();
-    renderOverlays();
-    return;
-  }
-
   if (!state.settings?.setup_completed) {
     rootEl.innerHTML = renderSetupWizard();
     renderOverlays();
     return;
   }
 
-  const sync = getSyncState();
   const tabs = [
-    { id: 'dashboard', label: 'Dashboard', icon: '◐' },
-    { id: 'log', label: 'Log', icon: '✎' },
-    { id: 'calendar', label: 'Calendar', icon: '▦' },
-    { id: 'settings', label: 'Profile', icon: '⚙' }
+    { id: 'dashboard', label: 'Home', icon: 'home' },
+    { id: 'log', label: 'Journal', icon: 'journal' },
+    { id: 'calendar', label: 'Calendar', icon: 'calendar' },
+    { id: 'alarms', label: 'Alarms', icon: 'alarm' },
+    { id: 'settings', label: 'Profile', icon: 'profile' }
   ];
 
   let mainContent = '';
   if (state.activeTab === 'dashboard') mainContent = renderDashboard();
   else if (state.activeTab === 'log') mainContent = renderLogTab();
   else if (state.activeTab === 'calendar') mainContent = renderCalendarTab();
+  else if (state.activeTab === 'alarms') mainContent = renderAlarmsTab();
   else mainContent = renderSettingsTab();
 
   rootEl.innerHTML = `
     <header class="topbar">
       <div class="topbar-inner">
-        <a href="#dashboard" class="brand-title" data-nav-tab="dashboard">OJT Journal</a>
+        <a href="#home" class="brand-title" data-nav-tab="dashboard">OJT Journal</a>
 
         <nav class="desktop-nav" aria-label="Primary navigation">
           ${tabs
@@ -2499,10 +2065,9 @@ function render() {
         </nav>
 
         <div class="topbar-actions">
-          ${renderSyncStatusPill(sync)}
           ${renderPwaInstallButton(false)}
           <button type="button" class="icon-btn" id="theme-toggle-btn" aria-label="Toggle dark mode" title="Toggle theme">
-            ${state.theme === 'dark' ? '☀' : '☾'}
+            ${iconSvg(state.theme === 'dark' ? 'sun' : 'moon', 18)}
           </button>
         </div>
       </div>
@@ -2517,7 +2082,7 @@ function render() {
         .map(
           (t) => `
         <button type="button" class="bottom-tab ${state.activeTab === t.id ? 'active' : ''}" data-nav-tab="${t.id}">
-          <span class="tab-icon" aria-hidden="true">${t.icon}</span>
+          <span class="tab-icon">${iconSvg(t.icon, 20)}</span>
           <span class="tab-label">${t.label}</span>
         </button>
       `
@@ -2528,10 +2093,6 @@ function render() {
 
   renderOverlays();
 }
-
-/* ============================================================================
- * 11. EVENT DELEGATION, LIVE CLOCK, REMINDERS & SERVICE WORKER
- * ============================================================================ */
 
 function startLiveClockIntervalIfNeeded() {
   clearInterval(state.timerInterval);
@@ -2554,12 +2115,9 @@ function startAlarmCountdownTicker() {
       el.innerHTML = `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`;
     } else {
       const anyAlarmOn = Boolean(state.alarms?.break_enabled || state.alarms?.lunch_enabled || state.alarms?.afternoon_enabled);
-      const pausedByWorkday = Boolean(anyAlarmOn && state.alarms?.working_days_only && !isTodayWorkingSchedule(state.settings, todayISO()));
-      el.textContent = pausedByWorkday
-        ? 'Paused today because "Only alarm on working days" is enabled.'
-        : anyAlarmOn
+      el.textContent = anyAlarmOn
         ? 'All scheduled alarms for today have completed.'
-        : 'No Break or Lunch alarms turned on yet.';
+        : 'Turn on a Break or Lunch alarm below.';
     }
   }, 1000);
 }
@@ -2579,7 +2137,7 @@ function startReminderWatcher() {
       const btn = document.getElementById('arm-alarm-btn');
       if (btn) {
         const armed = isBackgroundKeepAliveActive();
-        btn.textContent = armed ? 'Background Armed ✓' : 'Arm Background Alarm';
+        btn.textContent = armed ? 'Background Armed' : 'Arm Background Alarm';
         btn.className = `btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm`;
       }
     }
@@ -2601,7 +2159,6 @@ async function handleSaveEntry(formEl) {
     return;
   }
 
-  // Prevent duplicate entries for the same date when creating
   const duplicate = state.entries.find((e) => e.entry_date === entryDate && e.id !== state.editingEntryId);
   if (duplicate) {
     showToast(`An entry for ${entryDate} already exists. Edit it instead.`, 'error');
@@ -2628,8 +2185,8 @@ async function handleSaveEntry(formEl) {
     solutions: '',
     learnings: String(fd.get('learnings') || '').trim(),
     plans_tomorrow: '',
-    mood: String(fd.get('mood') || '😊'),
-    energy: Number(fd.get('energy') || 3),
+    mood: '',
+    energy: 3,
     photo_data_url: state.draftPhotoDataUrl || '',
     photo_path: state.draftPhotoRemoved ? null : (existing?.photo_path || null),
     photo_synced: state.draftPhotoDataUrl ? false : (!state.draftPhotoRemoved && Boolean(existing?.photo_path)),
@@ -2706,15 +2263,15 @@ async function downloadDatesPicturesPdf() {
     const drawPageHeader = (pageNum) => {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(13);
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(59, 18, 36);
       doc.text('OJT Dates & Pictures Documentation', margin, margin + 5);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
-      doc.setTextColor(100, 116, 139);
+      doc.setTextColor(107, 52, 75);
       doc.text(`Page ${pageNum} of ${totalPages}`, pageW - margin, margin + 5, { align: 'right' });
 
-      doc.setDrawColor(226, 232, 240);
+      doc.setDrawColor(219, 39, 119);
       doc.line(margin, margin + 9, pageW - margin, margin + 9);
     };
 
@@ -2730,13 +2287,13 @@ async function downloadDatesPicturesPdf() {
       const x = margin + col * (cellW + colGap);
       const y = margin + headerH + row * (cellH + rowGap);
 
-      doc.setDrawColor(203, 213, 225);
+      doc.setDrawColor(245, 208, 224);
       doc.setFillColor(255, 255, 255);
       doc.roundedRect(x, y, cellW, cellH, 2.5, 2.5, 'FD');
 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(10.5);
-      doc.setTextColor(15, 23, 42);
+      doc.setTextColor(59, 18, 36);
       doc.text(formatDatePretty(items[i].entry_date), x + 4, y + 7);
 
       const boxX = x + 4;
@@ -2754,12 +2311,12 @@ async function downloadDatesPicturesPdf() {
         const imgY = boxY + (boxH - drawH) / 2;
         doc.addImage(src, imageFormatFromDataUrl(src), imgX, imgY, drawW, drawH);
       } else {
-        doc.setDrawColor(226, 232, 240);
-        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(245, 208, 224);
+        doc.setFillColor(252, 236, 243);
         doc.roundedRect(boxX, boxY, boxW, boxH, 1.5, 1.5, 'FD');
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(9);
-        doc.setTextColor(148, 163, 184);
+        doc.setTextColor(150, 97, 119);
         doc.text('No picture attached', boxX + boxW / 2, boxY + boxH / 2, { align: 'center', baseline: 'middle' });
       }
     }
@@ -2781,7 +2338,6 @@ function attachGlobalListeners() {
     const target = e.target;
     if (!(target instanceof Element)) return;
 
-    // Close overlay backdrop or close button
     const closeBtn = target.closest('[data-close-overlay]');
     if (closeBtn && (target === closeBtn || closeBtn.tagName === 'BUTTON')) {
       const kind = closeBtn.getAttribute('data-close-overlay');
@@ -2789,7 +2345,6 @@ function attachGlobalListeners() {
       if (kind === 'view') state.viewingEntry = null;
       if (kind === 'ios') state.showIosGuide = false;
       if (kind === 'confirm') state.confirmDialog = null;
-      if (kind === 'cloud') state.showCloudModal = false;
       renderOverlays();
       return;
     }
@@ -2801,7 +2356,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    // Auth toggles
     const authModeBtn = target.closest('[data-auth-mode]');
     if (authModeBtn) {
       state.authMode = authModeBtn.getAttribute('data-auth-mode');
@@ -2820,38 +2374,16 @@ function attachGlobalListeners() {
       return;
     }
 
-    if (target.id === 'open-cloud-config-auth') {
-      state.showCloudModal = true;
-      renderOverlays();
-      return;
-    }
-
-    if (target.id === 'pin-forgot-btn') {
-      openConfirm(
-        'Clear Device PIN & Sign Out?',
-        'To protect your journal, resetting a forgotten PIN clears the device lock and signs you out so you can log back in with your password.',
-        'Clear PIN & Sign Out',
-        async () => {
-          if (state.user && state.settings) {
-            const nextSettings = { ...state.settings, pin_hash: null, updated_at: new Date().toISOString() };
-            await kvSet(`settings:${state.user.id}`, nextSettings);
-          }
-          await handleSignOut();
-        }
-      );
-      return;
-    }
-
-    if (target.id === 'pin-signout-btn' || target.id === 'signout-btn') {
+    if (target.id === 'signout-btn') {
       await handleSignOut();
       return;
     }
 
-    // Navigation tabs
     const navBtn = target.closest('[data-nav-tab]');
     if (navBtn) {
       e.preventDefault();
       state.activeTab = navBtn.getAttribute('data-nav-tab');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       render();
       return;
     }
@@ -2859,20 +2391,6 @@ function attachGlobalListeners() {
     const subBtn = target.closest('[data-settings-sub]');
     if (subBtn) {
       state.settingsSubTab = subBtn.getAttribute('data-settings-sub');
-      render();
-      return;
-    }
-
-    if (target.closest('[data-open-reports]')) {
-      state.activeTab = 'settings';
-      state.settingsSubTab = 'reports';
-      render();
-      return;
-    }
-
-    if (target.closest('[data-open-alarms]')) {
-      state.activeTab = 'settings';
-      state.settingsSubTab = 'schedule';
       render();
       return;
     }
@@ -2892,25 +2410,6 @@ function attachGlobalListeners() {
         render();
       });
       showToast('Alarm snoozed for 5 minutes.', 'info');
-      render();
-      return;
-    }
-
-    if (target.id === 'enable-alarms-today-btn') {
-      unlockAlarmAudio();
-      state.alarms = {
-        ...state.alarms,
-        working_days_only: false,
-        updated_at: new Date().toISOString()
-      };
-      await kvSet(`alarms:${state.user.id}`, state.alarms);
-      await resetFiredAlarmsForUser(state.user.id);
-      if (state.alarms.keep_alive !== false) {
-        await startBackgroundKeepAlive();
-      }
-      startReminderWatcher();
-      startAlarmCountdownTicker();
-      showToast('Alarms enabled for today and armed!', 'success');
       render();
       return;
     }
@@ -2936,14 +2435,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    if (target.closest('[data-jump-log-today]')) {
-      startNewOrEditEntry(null, todayISO());
-      state.activeTab = 'log';
-      render();
-      return;
-    }
-
-    // Setup preset hours
     const presetBtn = target.closest('[data-preset-hours]');
     if (presetBtn) {
       const val = presetBtn.getAttribute('data-preset-hours');
@@ -2953,35 +2444,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    // Add/Remove holiday
-    if (target.id === 'setup-add-holiday-btn' || target.id === 'sched-add-holiday-btn') {
-      const prefix = target.id.startsWith('setup') ? 'setup' : 'sched';
-      const dt = document.getElementById(`${prefix}-holiday-date`)?.value;
-      const lbl = document.getElementById(`${prefix}-holiday-label`)?.value.trim() || 'Holiday';
-      if (!dt) {
-        showToast('Pick a holiday date first.', 'error');
-        return;
-      }
-      const next = [...(state.settings.holidays || []).filter((h) => h.date !== dt), { date: dt, label: lbl }];
-      state.settings = { ...state.settings, holidays: next, updated_at: new Date().toISOString() };
-      await kvSet(`settings:${state.user.id}`, state.settings);
-      await enqueueSync('ojt_settings', 'upsert', state.user.id, state.settings);
-      render();
-      return;
-    }
-
-    const remHol = target.closest('[data-remove-holiday]');
-    if (remHol) {
-      const idx = Number(remHol.getAttribute('data-remove-holiday'));
-      const next = (state.settings.holidays || []).filter((_, i) => i !== idx);
-      state.settings = { ...state.settings, holidays: next, updated_at: new Date().toISOString() };
-      await kvSet(`settings:${state.user.id}`, state.settings);
-      await enqueueSync('ojt_settings', 'upsert', state.user.id, state.settings);
-      render();
-      return;
-    }
-
-    // Clock In / Clock Out
     if (target.id === 'clock-in-btn') {
       state.timer = {
         startedAtMs: Date.now(),
@@ -3019,12 +2481,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    if (target.id === 'whatif-reset-btn') {
-      state.whatIf = { extraHours: 0, missedDays: 0 };
-      render();
-      return;
-    }
-
     if (target.id === 'remove-draft-photo') {
       captureEntryFormDraft();
       state.draftPhotoDataUrl = '';
@@ -3039,7 +2495,20 @@ function attachGlobalListeners() {
       return;
     }
 
-    // View Own Entry
+    if (target.id === 'reset-avatar-initials-btn' && state.profile && state.user) {
+      state.profile = {
+        ...state.profile,
+        avatar_type: 'initials',
+        avatar_value: getInitials(state.profile.display_name || state.profile.username),
+        updated_at: new Date().toISOString()
+      };
+      await kvSet(`profile:${state.user.id}`, state.profile);
+      await enqueueSync('profiles', 'upsert', state.profile.id, state.profile);
+      showToast('Avatar switched to initials.', 'info');
+      render();
+      return;
+    }
+
     const viewOwnBtn = target.closest('[data-view-own-entry]');
     if (viewOwnBtn) {
       const id = viewOwnBtn.getAttribute('data-view-own-entry');
@@ -3056,7 +2525,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    // Edit / Delete Entry
     const editBtn = target.closest('[data-edit-entry]');
     if (editBtn) {
       const entry = state.entries.find((x) => x.id === editBtn.getAttribute('data-edit-entry'));
@@ -3089,7 +2557,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    // Calendar navigation & day sheet
     if (target.id === 'cal-prev-btn' || target.id === 'cal-next-btn') {
       const [y, m] = state.calendarMonth.split('-').map(Number);
       const dt = new Date(Date.UTC(y, m - 1 + (target.id === 'cal-next-btn' ? 1 : -1), 1));
@@ -3129,63 +2596,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    // Profile emoji pick
-    const emojiBtn = target.closest('[data-pick-emoji]');
-    if (emojiBtn) {
-      state.profile = {
-        ...state.profile,
-        avatar_type: 'emoji',
-        avatar_value: emojiBtn.getAttribute('data-pick-emoji'),
-        updated_at: new Date().toISOString()
-      };
-      await kvSet(`profile:${state.user.id}`, state.profile);
-      await enqueueSync('profiles', 'upsert', state.profile.id, state.profile);
-      render();
-      return;
-    }
-
-    if (target.id === 'remove-pin-btn') {
-      state.settings = { ...state.settings, pin_hash: null, updated_at: new Date().toISOString() };
-      await kvSet(`settings:${state.user.id}`, state.settings);
-      showToast('PIN lock removed.', 'info');
-      render();
-      return;
-    }
-    if (target.id === 'lock-now-btn' && state.settings?.pin_hash) {
-      state.pinLocked = true;
-      render();
-      return;
-    }
-
-    // Extras: To-Do & Contacts delete
-    const delTodo = target.closest('[data-delete-todo]');
-    if (delTodo) {
-      const id = delTodo.getAttribute('data-delete-todo');
-      const item = state.todos.find((t) => t.id === id);
-      if (item) {
-        const tomb = { ...item, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() };
-        await dbPut('todos', tomb);
-        state.todos = state.todos.filter((t) => t.id !== id);
-        await enqueueSync('todos', 'upsert', id, tomb);
-        render();
-      }
-      return;
-    }
-    const delContact = target.closest('[data-delete-contact]');
-    if (delContact) {
-      const id = delContact.getAttribute('data-delete-contact');
-      const item = state.contacts.find((c) => c.id === id);
-      if (item) {
-        const tomb = { ...item, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() };
-        await dbPut('contacts', tomb);
-        state.contacts = state.contacts.filter((c) => c.id !== id);
-        await enqueueSync('contacts', 'upsert', id, tomb);
-        render();
-      }
-      return;
-    }
-
-    // Reports & Export
     if (target.id === 'copy-weekly-summary-btn') {
       const wk = generateWeeklySummaryData();
       const lines = wk.journals.map((j) => `- ${j.date} (${j.hours}h): ${j.text}`);
@@ -3216,23 +2626,23 @@ function attachGlobalListeners() {
       return;
     }
     if (target.id === 'export-csv-btn') {
-      const headers = ['Date', 'Created At', 'Attendance', 'Time In', 'Time Out', 'Break (min)', 'Hours', 'Overtime', 'Undertime', 'Journal', 'Supervisor Remarks'];
+      const headers = ['Date', 'Saved At', 'Attendance', 'Time In', 'Time Out', 'Break (min)', 'Hours', 'Overtime', 'Undertime', 'Journal', 'Supervisor Remarks'];
       const rows = state.entries
         .slice()
         .sort((a, b) => (a.entry_date > b.entry_date ? 1 : -1))
-        .map((e) =>
+        .map((entry) =>
           [
-            e.entry_date,
-            formatCreatedDateTime(e.created_at),
-            e.attendance_type,
-            e.time_in,
-            e.time_out,
-            e.break_minutes,
-            e.hours_worked,
-            e.overtime_hours,
-            e.undertime_hours,
-            getEntryJournalText(e),
-            e.supervisor_remarks
+            entry.entry_date,
+            formatCreatedDateTime(entry.created_at),
+            entry.attendance_type,
+            entry.time_in,
+            entry.time_out,
+            entry.break_minutes,
+            entry.hours_worked,
+            entry.overtime_hours,
+            entry.undertime_hours,
+            getEntryJournalText(entry),
+            entry.supervisor_remarks
           ]
             .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
             .join(',')
@@ -3299,41 +2709,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    if (target.id === 'clear-sync-queue-btn') {
-      await clearSyncQueue();
-      showToast('Pending sync queue cleared.', 'info');
-      render();
-      return;
-    }
-
-    if (target.id === 'sync-now-btn' || target.closest('#top-sync-btn')) {
-      if (!isCloudConfigured()) {
-        if (state.user) {
-          state.activeTab = 'settings';
-          state.settingsSubTab = 'cloud';
-          render();
-        }
-        showToast('Add your Supabase URL & Anon Key in Cloud Sync settings.', 'info');
-        return;
-      }
-      const res = await flushSyncQueue(true);
-      if (state.user?.mode === 'supabase') {
-        await pullRemoteState(state.user.id);
-        const allEntries = await dbGetAll('entries');
-        state.entries = allEntries.filter((e) => e.user_id === state.user.id && !e.deleted_at);
-        state.entries = await hydrateMissingEntryPhotos(state.entries);
-      }
-      const remaining = await refreshQueueMetrics();
-      if (res.failed > 0 || remaining > 0) {
-        showToast(res.lastError ? `Sync failed: ${res.lastError}` : `${remaining} item(s) still pending in queue.`, 'error');
-      } else {
-        showToast(res.synced > 0 ? `Synced ${res.synced} change(s)!` : 'Everything is synced!', 'success');
-      }
-      render();
-      return;
-    }
-
-    // PWA Install Prompt
     if (target.id === 'pwa-install-btn' && state.deferredInstallPrompt) {
       await state.deferredInstallPrompt.prompt();
       const choice = await state.deferredInstallPrompt.userChoice;
@@ -3350,7 +2725,6 @@ function attachGlobalListeners() {
     }
   });
 
-  // Form submissions
   document.addEventListener('submit', async (e) => {
     const form = e.target;
     if (!(form instanceof HTMLFormElement)) return;
@@ -3377,19 +2751,6 @@ function attachGlobalListeners() {
       return;
     }
 
-    if (form.id === 'pin-unlock-form') {
-      const fd = new FormData(form);
-      const pin = String(fd.get('pin') || '');
-      const hashed = await hashSecret(pin, state.user.id);
-      if (hashed === state.settings.pin_hash) {
-        state.pinLocked = false;
-        render();
-      } else {
-        showToast('Incorrect PIN code.', 'error');
-      }
-      return;
-    }
-
     if (form.id === 'alarms-settings-form') {
       unlockAlarmAudio();
       const fd = new FormData(form);
@@ -3403,7 +2764,7 @@ function attachGlobalListeners() {
         afternoon_enabled: fd.get('afternoon_enabled') === 'on',
         afternoon_time: String(fd.get('afternoon_time') || '15:00'),
         afternoon_minutes: Math.max(1, Number(fd.get('afternoon_minutes') || 15)),
-        working_days_only: fd.get('working_days_only') === 'on',
+        working_days_only: false,
         sound_enabled: fd.get('sound_enabled') === 'on',
         sound_tone: String(fd.get('sound_tone') || 'loud_ring'),
         keep_alive: fd.get('keep_alive') === 'on',
@@ -3420,7 +2781,7 @@ function attachGlobalListeners() {
         stopBackgroundKeepAlive();
       }
 
-      if (anyEnabled && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      if (anyEnabled && !isNativeAndroidApp() && typeof Notification !== 'undefined' && Notification.permission === 'default') {
         await Notification.requestPermission();
       }
       startReminderWatcher();
@@ -3432,7 +2793,6 @@ function attachGlobalListeners() {
 
     if (form.id === 'setup-wizard-form' || form.id === 'schedule-settings-form') {
       const fd = new FormData(form);
-      const workingDays = fd.getAll('working_days').map(Number);
       const nextSettings = {
         ...state.settings,
         required_hours: Math.max(1, Number(fd.get('required_hours') || 486)),
@@ -3441,9 +2801,10 @@ function attachGlobalListeners() {
         time_in: String(fd.get('time_in') || '08:00'),
         time_out: String(fd.get('time_out') || '17:00'),
         lunch_minutes: Math.max(0, Number(fd.get('lunch_minutes') || 60)),
-        working_days: workingDays.length ? workingDays : [1, 2, 3, 4, 5],
-        reminder_enabled: form.id === 'schedule-settings-form' ? fd.get('reminder_enabled') === 'on' : state.settings.reminder_enabled,
-        reminder_time: form.id === 'schedule-settings-form' ? String(fd.get('reminder_time') || '16:45') : state.settings.reminder_time,
+        working_days: [1, 2, 3, 4, 5],
+        holidays: [],
+        reminder_enabled: false,
+        pin_hash: null,
         setup_completed: true,
         updated_at: new Date().toISOString()
       };
@@ -3464,9 +2825,11 @@ function attachGlobalListeners() {
 
     if (form.id === 'profile-form') {
       const fd = new FormData(form);
+      const displayName = String(fd.get('display_name') || '').trim();
       state.profile = {
         ...state.profile,
-        display_name: String(fd.get('display_name') || '').trim(),
+        display_name: displayName,
+        avatar_value: state.profile?.avatar_type === 'image' ? state.profile.avatar_value : getInitials(displayName || state.profile?.username),
         school_course: String(fd.get('school_course') || '').trim(),
         company: String(fd.get('company') || '').trim(),
         supervisor_name: String(fd.get('supervisor_name') || '').trim(),
@@ -3477,100 +2840,12 @@ function attachGlobalListeners() {
       await enqueueSync('profiles', 'upsert', state.profile.id, state.profile);
       showToast('Profile saved!', 'success');
       render();
-      return;
-    }
-
-    if (form.id === 'pin-set-form') {
-      const fd = new FormData(form);
-      const pin = String(fd.get('new_pin') || '').trim();
-      if (!/^\d{4,8}$/.test(pin)) {
-        showToast('Enter a 4–8 digit numeric PIN.', 'error');
-        return;
-      }
-      const pinHash = await hashSecret(pin, state.user.id);
-      state.settings = { ...state.settings, pin_hash: pinHash, updated_at: new Date().toISOString() };
-      await kvSet(`settings:${state.user.id}`, state.settings);
-      showToast('App PIN lock enabled on this device.', 'success');
-      render();
-      return;
-    }
-
-    if (form.id === 'todo-form') {
-      const fd = new FormData(form);
-      const now = new Date().toISOString();
-      const todo = {
-        id: uid(),
-        user_id: state.user.id,
-        title: String(fd.get('title') || '').trim(),
-        priority: String(fd.get('priority') || 'Medium'),
-        due_date: String(fd.get('due_date') || '') || null,
-        done: false,
-        deleted_at: null,
-        updated_at: now,
-        created_at: now
-      };
-      await dbPut('todos', todo);
-      state.todos.push(todo);
-      await enqueueSync('todos', 'upsert', todo.id, todo);
-      render();
-      return;
-    }
-
-    if (form.id === 'contact-form') {
-      const fd = new FormData(form);
-      const now = new Date().toISOString();
-      const contact = {
-        id: uid(),
-        user_id: state.user.id,
-        name: String(fd.get('name') || '').trim(),
-        role: String(fd.get('role') || 'Colleague').trim(),
-        company: state.profile?.company || '',
-        email: String(fd.get('email') || '').trim(),
-        phone: String(fd.get('phone') || '').trim(),
-        notes: String(fd.get('notes') || '').trim(),
-        deleted_at: null,
-        updated_at: now,
-        created_at: now
-      };
-      await dbPut('contacts', contact);
-      state.contacts.push(contact);
-      await enqueueSync('contacts', 'upsert', contact.id, contact);
-      showToast('Contact saved.', 'success');
-      render();
-      return;
-    }
-
-    if (form.id === 'cloud-config-form' || form.id === 'auth-cloud-form') {
-      const fd = new FormData(form);
-      const url = String(fd.get('url') || '').trim();
-      const anonKey = String(fd.get('anonKey') || '').trim();
-      saveSupabaseConfig(url, anonKey);
-      initSupabaseClient();
-      await refreshQueueMetrics();
-      state.showCloudModal = false;
-      showToast(url && anonKey ? 'Cloud configuration saved!' : 'Switched to offline-only mode.', 'success');
-      render();
     }
   });
 
-  // Input / change live handlers
   document.addEventListener('input', async (e) => {
     const t = e.target;
     if (!(t instanceof Element)) return;
-
-    if (t.id === 'whatif-extra' || t.id === 'whatif-missed') {
-      state.whatIf = {
-        extraHours: Number(document.getElementById('whatif-extra')?.value || 0),
-        missedDays: Number(document.getElementById('whatif-missed')?.value || 0)
-      };
-      render();
-      const ref = document.getElementById(t.id);
-      if (ref) {
-        ref.focus();
-        ref.setSelectionRange?.(ref.value.length, ref.value.length);
-      }
-      return;
-    }
 
     if (t.id === 'entry-time-in' || t.id === 'entry-time-out' || t.id === 'entry-break' || t.id === 'entry-attendance') {
       const ti = document.getElementById('entry-time-in')?.value || '';
@@ -3596,7 +2871,6 @@ function attachGlobalListeners() {
         ref.focus();
         ref.setSelectionRange(ref.value.length, ref.value.length);
       }
-      return;
     }
   });
 
@@ -3613,16 +2887,6 @@ function attachGlobalListeners() {
     } else if (t.id === 'weekly-summary-select') {
       state.selectedWeekStart = t.value;
       render();
-    } else if (t.hasAttribute('data-toggle-todo')) {
-      const id = t.getAttribute('data-toggle-todo');
-      const todo = state.todos.find((x) => x.id === id);
-      if (todo) {
-        todo.done = t.checked;
-        todo.updated_at = new Date().toISOString();
-        await dbPut('todos', todo);
-        await enqueueSync('todos', 'upsert', todo.id, todo);
-        render();
-      }
     } else if (t.id === 'entry-photo' && t.files?.[0]) {
       try {
         captureEntryFormDraft();
@@ -3687,14 +2951,6 @@ async function bootstrap() {
     window.navigator.standalone === true;
 
   initSupabaseClient();
-  onSyncStatusChange(() => {
-    const existingPill = document.getElementById('top-sync-btn');
-    if (existingPill) {
-      const tmp = document.createElement('div');
-      tmp.innerHTML = renderSyncStatusPill(getSyncState());
-      if (tmp.firstElementChild) existingPill.replaceWith(tmp.firstElementChild);
-    }
-  });
 
   window.addEventListener('online', async () => {
     await refreshQueueMetrics();
@@ -3712,7 +2968,6 @@ async function bootstrap() {
     render();
   });
 
-  // Register Service Worker for offline PWA capability & notification button actions
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/service-worker.js').catch(() => {
       // Service worker registration optional in unsupported sandboxes
@@ -3740,7 +2995,6 @@ async function bootstrap() {
     });
   }
 
-  // Restore session or detect Supabase password recovery redirect
   const savedUser = await kvGet('active_session_user', null);
   const sb = getSupabase();
   const isRecoveryHash = window.location.hash.includes('type=recovery');

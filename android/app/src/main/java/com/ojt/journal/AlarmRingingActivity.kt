@@ -17,6 +17,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 class AlarmRingingActivity : AppCompatActivity() {
 
@@ -51,28 +53,33 @@ class AlarmRingingActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#1E0B16"))
             setPadding(dp(28), dp(48), dp(28), dp(48))
         }
 
-        val iconView = TextView(this).apply {
-            text = "⏰"
-            textSize = 64f
-            gravity = Gravity.CENTER
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
+            val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(
+                dp(28) + insets.left,
+                dp(48) + insets.top,
+                dp(28) + insets.right,
+                dp(48) + insets.bottom
+            )
+            WindowInsetsCompat.CONSUMED
         }
 
         val kickerView = TextView(this).apply {
             text = "OJT DIGITAL JOURNAL ALARM"
             textSize = 13f
-            setTextColor(Color.parseColor("#60A5FA"))
+            setTextColor(Color.parseColor("#F472B6"))
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(0, dp(16), 0, dp(8))
+            setPadding(0, 0, 0, dp(12))
         }
 
         val titleView = TextView(this).apply {
             text = titleText
-            textSize = 30f
+            textSize = 32f
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -82,7 +89,7 @@ class AlarmRingingActivity : AppCompatActivity() {
         val bodyView = TextView(this).apply {
             text = bodyText
             textSize = 17f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#FBCFE8"))
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(36))
         }
@@ -93,7 +100,7 @@ class AlarmRingingActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EF4444"))
+                setColor(Color.parseColor("#DB2777"))
                 cornerRadius = dp(14).toFloat()
             }
             setPadding(dp(24), dp(18), dp(24), dp(18))
@@ -113,7 +120,7 @@ class AlarmRingingActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#334155"))
+                setColor(Color.parseColor("#3E2234"))
                 cornerRadius = dp(14).toFloat()
             }
             setPadding(dp(24), dp(16), dp(24), dp(16))
@@ -136,7 +143,6 @@ class AlarmRingingActivity : AppCompatActivity() {
             topMargin = dp(14)
         }
 
-        root.addView(iconView)
         root.addView(kickerView)
         root.addView(titleView)
         root.addView(bodyView)

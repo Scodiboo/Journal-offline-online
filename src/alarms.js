@@ -615,53 +615,38 @@ export function isTodayWorkingSchedule(settings, todayIso) {
   return true;
 }
 
-export function buildActiveAlarmList(alarms, settings, entries, todayIso) {
+export function buildActiveAlarmList(alarms, settings) {
   const list = [];
   if (!alarms) return list;
-  const ignoreWorkdayCheck = !alarms.working_days_only;
-  const isWorkday = ignoreWorkdayCheck || isTodayWorkingSchedule(settings, todayIso);
 
-  if (isWorkday) {
-    if (alarms.break_enabled && alarms.break_time) {
-      const mins = Math.max(1, Number(alarms.break_minutes) || 15);
-      list.push({
-        kind: 'break',
-        time: alarms.break_time,
-        title: 'Break Time!',
-        body: `It is ${format12h(alarms.break_time)} — take your ${mins}-minute break.`
-      });
-    }
-    if (alarms.lunch_enabled && alarms.lunch_time) {
-      const lunchMins = Math.max(1, Number(settings?.lunch_minutes) || 60);
-      list.push({
-        kind: 'lunch',
-        time: alarms.lunch_time,
-        title: 'Lunch Break!',
-        body: `It is ${format12h(alarms.lunch_time)} — enjoy your ${lunchMins}-minute lunch break.`
-      });
-    }
-    if (alarms.afternoon_enabled && alarms.afternoon_time) {
-      const mins = Math.max(1, Number(alarms.afternoon_minutes) || 15);
-      list.push({
-        kind: 'afternoon',
-        time: alarms.afternoon_time,
-        title: 'Afternoon Break!',
-        body: `It is ${format12h(alarms.afternoon_time)} — take your ${mins}-minute afternoon break.`
-      });
-    }
+  if (alarms.break_enabled && alarms.break_time) {
+    const mins = Math.max(1, Number(alarms.break_minutes) || 15);
+    list.push({
+      kind: 'break',
+      time: alarms.break_time,
+      title: 'Break Time',
+      body: `It is ${format12h(alarms.break_time)} — take your ${mins}-minute break.`
+    });
+  }
+  if (alarms.lunch_enabled && alarms.lunch_time) {
+    const lunchMins = Math.max(1, Number(settings?.lunch_minutes) || 60);
+    list.push({
+      kind: 'lunch',
+      time: alarms.lunch_time,
+      title: 'Lunch Break',
+      body: `It is ${format12h(alarms.lunch_time)} — enjoy your ${lunchMins}-minute lunch break.`
+    });
+  }
+  if (alarms.afternoon_enabled && alarms.afternoon_time) {
+    const mins = Math.max(1, Number(alarms.afternoon_minutes) || 15);
+    list.push({
+      kind: 'afternoon',
+      time: alarms.afternoon_time,
+      title: 'Afternoon Break',
+      body: `It is ${format12h(alarms.afternoon_time)} — take your ${mins}-minute afternoon break.`
+    });
   }
 
-  if (settings?.reminder_enabled && settings?.reminder_time) {
-    const loggedToday = (entries || []).some((e) => e.entry_date === todayIso);
-    if (!loggedToday) {
-      list.push({
-        kind: 'reminder',
-        time: settings.reminder_time,
-        title: 'OJT Journal Reminder',
-        body: "Don't forget to log today's OJT hours and journal before heading out!"
-      });
-    }
-  }
   return list;
 }
 

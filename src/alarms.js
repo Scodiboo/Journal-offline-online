@@ -1,23 +1,32 @@
 /**
  * ============================================================================
- * OJT DIGITAL JOURNAL — BREAK & LUNCH ALARM ENGINE
+ * OJT DIGITAL JOURNAL — LOUD & PERSISTENT BUILT-IN ALARM ENGINE
  * ============================================================================
- * Supports:
- * 1. Exact in-tab & background-tab timers + Web Audio chime + Vibration
- * 2. Service Worker OS notifications (work when minimized / on other websites)
- * 3. Scheduled TimestampTrigger notifications (where supported by Chrome PWA)
- * 4. Native Calendar (.ics) export so phone Calendar/Clock alarms even if closed
+ * Features:
+ * 1. Loud, noisy alarm clock & siren tones boosted via DynamicsCompressorNode
+ * 2. Background persistence via silent MediaSession <audio loop> + inline
+ *    Web Worker ticker so background tabs keep firing on the exact second
+ * 3. Auto-arms on first user tap when enabled + Dismiss / 5-min Snooze
+ * 4. Service Worker OS notifications + TimestampTrigger where supported
  */
 
 import { kvGet, kvSet } from './db.js';
 import { todayISO } from './quota.js';
 
 let audioCtx = null;
+let masterCompressor = null;
 let chimeLoopTimer = null;
 let chimeStopTimer = null;
 let scheduledTimeouts = [];
+let snoozeTimeoutId = null;
+let activeSnoozeTarget = null; // { timeMs, title, body, kind }
 let pollInterval = null;
+let bgWorker = null;
 let visibilityHandler = null;
+let gestureHandler = null;
+let keepAliveAudio = null;
+let keepAliveBlobUrl = null;
+let keepAliveRunning = false;
 
 export function defaultAlarmsForUser(userId) {
   return {
@@ -32,6 +41,8 @@ export function defaultAlarmsForUser(userId) {
     afternoon_minutes: 15,
     working_days_only: true,
     sound_enabled: true,
+    sound_tone: 'loud_ring', // 'loud_ring' | 'digital' | 'classic' | 'chime'
+    keep_alive: true,
     updated_at: new Date().toISOString()
   };
 }
@@ -41,13 +52,61 @@ function getAudioContext() {
   if (!Ctx) return null;
   if (!audioCtx) {
     audioCtx = new Ctx();
+    masterCompressor = audioCtx.createDynamicsCompressor();
+    masterCompressor.threshold.setValueAtTime(-16, audioCtx.currentTime);
+    masterCompressor.knee.setValueAtTime(10, audioCtx.currentTime);
+    masterCompressor.ratio.setValueAtTime(12, audioCtx.currentTime);
+    masterCompressor.attack.setValueAtTime(0.002, audioCtx.currentTime);
+    masterCompressor.release.setValueAtTime(0.12, audioCtx.currentTime);
+    const outGain = audioCtx.createGain();
+    outGain.gain.setValueAtTime(1.0, audioCtx.currentTime);
+    masterCompressor.connect(outGain);
+    outGain.connect(audioCtx.destination);
   }
   return audioCtx;
 }
 
+function getMasterDestination() {
+  const ctx = getAudioContext();
+  if (!ctx) return null;
+  return masterCompressor || ctx.destination;
+}
+
 /**
- * Unlocks Web Audio on user interaction so scheduled alarms can play sound.
+ * Generates a tiny 1-second ultra-low PCM WAV Blob URL so mobile/desktop browsers
+ * treat the app as an active MediaSession and keep background timers awake.
  */
+function createKeepAliveWavUrl() {
+  if (keepAliveBlobUrl) return keepAliveBlobUrl;
+  const sampleRate = 8000;
+  const numSamples = sampleRate; // 1 second
+  const buffer = new ArrayBuffer(44 + numSamples);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples, true);
+  for (let i = 0; i < numSamples; i++) {
+    // Minimal alternating 1-LSB signal prevents OS silence culling while staying inaudible
+    view.setUint8(44 + i, i % 2 === 0 ? 128 : 129);
+  }
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  keepAliveBlobUrl = URL.createObjectURL(blob);
+  return keepAliveBlobUrl;
+}
+
 export function unlockAlarmAudio() {
   try {
     const ctx = getAudioContext();
@@ -59,28 +118,164 @@ export function unlockAlarmAudio() {
   }
 }
 
-function playSingleChimePattern() {
+/**
+ * Keeps the app persistent in background tabs/apps via MediaSession + low-power audio loop.
+ */
+export async function startBackgroundKeepAlive() {
+  unlockAlarmAudio();
+  try {
+    if (!keepAliveAudio) {
+      keepAliveAudio = document.createElement('audio');
+      keepAliveAudio.src = createKeepAliveWavUrl();
+      keepAliveAudio.loop = true;
+      keepAliveAudio.volume = 0.008;
+      keepAliveAudio.setAttribute('playsinline', '');
+    }
+    await keepAliveAudio.play();
+    keepAliveRunning = true;
+
+    const navAny = /** @type {any} */ (navigator);
+    const MetaCtor = /** @type {any} */ (window).MediaMetadata;
+    if (navAny.mediaSession) {
+      if (MetaCtor) {
+        navAny.mediaSession.metadata = new MetaCtor({
+          title: 'OJT Break & Lunch Alarm Armed',
+          artist: 'OJT Digital Journal',
+          album: 'Background Alarm Active'
+        });
+      }
+      navAny.mediaSession.playbackState = 'playing';
+    }
+    return true;
+  } catch {
+    keepAliveRunning = false;
+    return false;
+  }
+}
+
+export function stopBackgroundKeepAlive() {
+  if (keepAliveAudio) {
+    try {
+      keepAliveAudio.pause();
+    } catch {
+      // ignore
+    }
+  }
+  const navAny = /** @type {any} */ (navigator);
+  if (navAny.mediaSession) {
+    try {
+      navAny.mediaSession.playbackState = 'none';
+    } catch {
+      // ignore
+    }
+  }
+  keepAliveRunning = false;
+}
+
+export function isBackgroundKeepAliveActive() {
+  return Boolean(keepAliveRunning && keepAliveAudio && !keepAliveAudio.paused);
+}
+
+function playTonePattern(tone = 'loud_ring') {
   try {
     const ctx = getAudioContext();
-    if (!ctx) return;
+    const dest = getMasterDestination();
+    if (!ctx || !dest) return;
     if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
     }
     const now = ctx.currentTime;
-    const notes = [523.25, 659.25, 783.99, 1046.5]; // C5 - E5 - G5 - C6
-    notes.forEach((freq, idx) => {
-      const start = now + idx * 0.14;
-      const osc = ctx.createOscillator();
+
+    if (tone === 'digital') {
+      // Piercing fast piezo digital alarm beeps
+      [0, 0.14, 0.28, 0.42, 0.64, 0.78].forEach((offset) => {
+        const start = now + offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(2093, start);
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.6, start + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.1);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start(start);
+        osc.stop(start + 0.11);
+      });
+      return;
+    }
+
+    if (tone === 'chime') {
+      [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+        const start = now + idx * 0.14;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.45, start + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.44);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start(start);
+        osc.stop(start + 0.46);
+      });
+      return;
+    }
+
+    if (tone === 'classic') {
+      [
+        [880, 0],
+        [698.46, 0.18],
+        [880, 0.36],
+        [698.46, 0.54]
+      ].forEach(([freq, offset]) => {
+        const start = now + offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.55, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.16);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start(start);
+        osc.stop(start + 0.17);
+      });
+      return;
+    }
+
+    // Default 'loud_ring': high-energy noisy dual-oscillator alarm clock ring
+    const bursts = [
+      [1046.5, 1396.9, 0],
+      [1396.9, 1760.0, 0.11],
+      [1046.5, 1396.9, 0.22],
+      [1396.9, 1760.0, 0.33],
+      [1046.5, 1396.9, 0.44],
+      [1396.9, 1760.0, 0.55],
+      [1046.5, 1396.9, 0.66],
+      [1396.9, 1760.0, 0.77]
+    ];
+    bursts.forEach(([f1, f2, offset]) => {
+      const start = now + offset;
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, start);
+      osc1.type = 'sawtooth';
+      osc2.type = 'square';
+      osc1.frequency.setValueAtTime(f1, start);
+      osc2.frequency.setValueAtTime(f2, start);
       gain.gain.setValueAtTime(0.001, start);
-      gain.gain.exponentialRampToValueAtTime(0.24, start + 0.03);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.42);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.45);
+      gain.gain.exponentialRampToValueAtTime(0.68, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.095);
+      osc1.connect(gain);
+      osc2.connect(gain);
+      gain.connect(dest);
+      osc1.start(start);
+      osc2.start(start);
+      osc1.stop(start + 0.1);
+      osc2.stop(start + 0.1);
     });
   } catch {
     // Ignore audio playback errors
@@ -98,12 +293,15 @@ export function stopAlarmChime() {
   }
 }
 
-export function playAlarmChime(durationMs = 16000) {
+/**
+ * Rings loudly and continuously (default up to 5 minutes) until dismissed or snoozed.
+ */
+export function playAlarmChime(durationMs = 300000, tone = 'loud_ring') {
   stopAlarmChime();
-  playSingleChimePattern();
+  playTonePattern(tone);
   chimeLoopTimer = setInterval(() => {
-    playSingleChimePattern();
-  }, 2400);
+    playTonePattern(tone);
+  }, 1050);
   chimeStopTimer = setTimeout(() => {
     stopAlarmChime();
   }, durationMs);
@@ -120,8 +318,12 @@ export async function showOsAlarmNotification(title, body, tag = 'ojt-alarm') {
     tag,
     renotify: true,
     requireInteraction: true,
-    vibrate: [250, 120, 250, 120, 400],
-    data: { url: '/' }
+    vibrate: [500, 150, 500, 150, 500, 150, 500],
+    actions: [
+      { action: 'snooze', title: 'Snooze 5 min' },
+      { action: 'dismiss', title: 'Dismiss' }
+    ],
+    data: { url: '/', title, body }
   };
 
   try {
@@ -225,9 +427,91 @@ export function buildActiveAlarmList(alarms, settings, entries, todayIso) {
   return list;
 }
 
-/**
- * Registers background Service Worker notification triggers where supported.
- */
+export function getNextAlarmInfo(alarms, settings, entries) {
+  const now = new Date();
+  const nowMs = now.getTime();
+  let best = null;
+
+  if (activeSnoozeTarget && activeSnoozeTarget.timeMs > nowMs) {
+    best = {
+      kind: activeSnoozeTarget.kind || 'snooze',
+      title: `${activeSnoozeTarget.title} (Snoozed)`,
+      timeLabel: new Date(activeSnoozeTarget.timeMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      targetMs: activeSnoozeTarget.timeMs,
+      remainingMs: activeSnoozeTarget.timeMs - nowMs
+    };
+  }
+
+  const todayIso = todayISO();
+  const list = buildActiveAlarmList(alarms, settings, entries, todayIso);
+  for (const item of list) {
+    const p = parseHHMM(item.time);
+    if (!p) continue;
+    const fireAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), p.h, p.m, 0, 0).getTime();
+    if (fireAt > nowMs && (!best || fireAt < best.targetMs)) {
+      best = {
+        kind: item.kind,
+        title: item.title.replace(/!$/, ''),
+        timeLabel: format12h(item.time),
+        targetMs: fireAt,
+        remainingMs: fireAt - nowMs
+      };
+    }
+  }
+
+  return best;
+}
+
+export function formatCountdownHMS(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+export function scheduleSnoozeAlarm(item, minutes = 5, alarms, onTrigger) {
+  if (snoozeTimeoutId) {
+    clearTimeout(snoozeTimeoutId);
+    snoozeTimeoutId = null;
+  }
+  stopAlarmChime();
+  const delayMs = Math.max(1, minutes) * 60 * 1000;
+  const targetMs = Date.now() + delayMs;
+  const snoozedItem = {
+    kind: item?.kind || 'snooze',
+    title: item?.title || 'OJT Break Alarm',
+    body: item?.body || 'Snoozed OJT alarm is ringing!'
+  };
+  activeSnoozeTarget = { ...snoozedItem, timeMs: targetMs };
+
+  snoozeTimeoutId = setTimeout(async () => {
+    activeSnoozeTarget = null;
+    snoozeTimeoutId = null;
+    if (alarms?.sound_enabled !== false) {
+      playAlarmChime(300000, alarms?.sound_tone || 'loud_ring');
+      try {
+        navigator.vibrate?.([500, 150, 500, 150, 500, 150, 500]);
+      } catch {
+        // ignore
+      }
+    }
+    await showOsAlarmNotification(snoozedItem.title, snoozedItem.body, `ojt-alarm-snooze-${Date.now()}`);
+    if (onTrigger) onTrigger(snoozedItem);
+  }, delayMs);
+
+  return targetMs;
+}
+
+export function clearSnoozeAlarm() {
+  if (snoozeTimeoutId) {
+    clearTimeout(snoozeTimeoutId);
+    snoozeTimeoutId = null;
+  }
+  activeSnoozeTarget = null;
+}
+
 export async function syncAlarmsWithServiceWorker(alarms, settings) {
   if (!('serviceWorker' in navigator)) return;
   try {
@@ -236,13 +520,11 @@ export async function syncAlarmsWithServiceWorker(alarms, settings) {
 
     reg.active?.postMessage({ type: 'SYNC_ALARMS', alarms, settings });
 
-    // Periodic Background Sync (installed PWAs on Chromium)
     const periodicSync = /** @type {any} */ (reg).periodicSync;
     if (periodicSync && typeof periodicSync.register === 'function') {
       periodicSync.register('ojt-break-lunch-check', { minInterval: 15 * 60 * 1000 }).catch(() => {});
     }
 
-    // Experimental Notification Triggers (TimestampTrigger) for closed-tab OS notifications
     const TriggerCtor = /** @type {any} */ (window).TimestampTrigger;
     if (
       TriggerCtor &&
@@ -250,7 +532,6 @@ export async function syncAlarmsWithServiceWorker(alarms, settings) {
       Notification.permission === 'granted' &&
       'showTrigger' in Notification.prototype
     ) {
-      // Cancel older pending alarm notifications first
       const existing = await reg.getNotifications({ includeTriggered: false });
       existing.forEach((n) => {
         if (String(n.tag || '').startsWith('ojt-scheduled-')) {
@@ -275,9 +556,9 @@ export async function syncAlarmsWithServiceWorker(alarms, settings) {
               badge: '/pwa-192x192.png',
               tag: `ojt-scheduled-${item.kind}-${todayIso}`,
               requireInteraction: true,
-              vibrate: [250, 120, 250, 120, 400],
+              vibrate: [500, 150, 500, 150, 500, 150, 500],
               showTrigger: new TriggerCtor(targetDate.getTime()),
-              data: { url: '/' }
+              data: { url: '/', title: item.title, body: item.body }
             })
           );
         }
@@ -295,16 +576,28 @@ function clearSchedulerTimers() {
     clearInterval(pollInterval);
     pollInterval = null;
   }
+  if (bgWorker) {
+    try {
+      bgWorker.terminate();
+    } catch {
+      // ignore
+    }
+    bgWorker = null;
+  }
   if (visibilityHandler) {
     document.removeEventListener('visibilitychange', visibilityHandler);
     visibilityHandler = null;
   }
+  if (gestureHandler) {
+    document.removeEventListener('pointerdown', gestureHandler);
+    gestureHandler = null;
+  }
 }
 
 /**
- * Starts exact second-level timers + catch-up polling for Break, Lunch & Daily Reminders.
+ * Starts exact timers + background Web Worker ticker + auto-arm on first tap.
  */
-export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntries, onTrigger }) {
+export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntries, onTrigger, onArmedChange }) {
   clearSchedulerTimers();
   const userId = getUserId();
   if (!userId) return;
@@ -330,15 +623,14 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
       const fireKey = `${todayIso}:${item.kind}:${item.time}`;
       if (firedMap[fireKey]) continue;
 
-      // Fire when current minute matches or within a 2-minute catch-up window after wake
       if (nowTotalMin >= parsed.totalMinutes && nowTotalMin <= parsed.totalMinutes + 2) {
         firedMap[fireKey] = new Date().toISOString();
         mapChanged = true;
 
         if (alarms.sound_enabled !== false) {
-          playAlarmChime();
+          playAlarmChime(300000, alarms.sound_tone || 'loud_ring');
           try {
-            navigator.vibrate?.([250, 120, 250, 120, 400]);
+            navigator.vibrate?.([500, 150, 500, 150, 500, 150, 500]);
           } catch {
             // ignore
           }
@@ -349,7 +641,6 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
     }
 
     if (mapChanged) {
-      // Keep only last 14 entries in firedMap so storage stays tiny
       const keys = Object.keys(firedMap).slice(-14);
       const trimmed = {};
       keys.forEach((k) => {
@@ -359,7 +650,6 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
     }
   };
 
-  // Schedule exact setTimeout for every upcoming alarm today
   const scheduleExactTimers = () => {
     scheduledTimeouts.forEach((id) => clearTimeout(id));
     scheduledTimeouts = [];
@@ -385,9 +675,37 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
   checkAndFire();
   syncAlarmsWithServiceWorker(getAlarms(), getSettings());
 
+  // Inline Web Worker keeps ticking smoothly even when browser throttles background tabs
+  if (typeof Worker !== 'undefined') {
+    try {
+      const workerCode = 'setInterval(() => postMessage("tick"), 3000);';
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const workerUrl = URL.createObjectURL(blob);
+      bgWorker = new Worker(workerUrl);
+      URL.revokeObjectURL(workerUrl);
+      bgWorker.onmessage = () => {
+        checkAndFire();
+      };
+    } catch {
+      bgWorker = null;
+    }
+  }
+
   pollInterval = setInterval(() => {
     checkAndFire();
-  }, 15000);
+  }, 10000);
+
+  // Automatically unlock & arm persistent background audio on first tap when alarms are enabled
+  gestureHandler = async (e) => {
+    if (e.target instanceof Element && e.target.closest('#arm-alarm-btn')) return;
+    const al = getAlarms();
+    const anyOn = Boolean(al?.break_enabled || al?.lunch_enabled || al?.afternoon_enabled);
+    if (anyOn && al?.keep_alive !== false && !isBackgroundKeepAliveActive()) {
+      const armed = await startBackgroundKeepAlive();
+      if (armed && onArmedChange) onArmedChange();
+    }
+  };
+  document.addEventListener('pointerdown', gestureHandler, { passive: true });
 
   visibilityHandler = () => {
     if (document.visibilityState === 'visible') {
@@ -400,67 +718,7 @@ export function startAlarmScheduler({ getUserId, getAlarms, getSettings, getEntr
 
 export function stopAlarmScheduler() {
   clearSchedulerTimers();
+  clearSnoozeAlarm();
   stopAlarmChime();
-}
-
-/**
- * Builds an .ics calendar file with repeating Break & Lunch alarms for phones/desktops.
- */
-export function buildBreakLunchIcs(alarms, settings) {
-  const byDayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-  const workingDays = Array.isArray(settings?.working_days) && settings.working_days.length
-    ? settings.working_days
-    : [1, 2, 3, 4, 5];
-  const byDayRule = alarms?.working_days_only
-    ? `;BYDAY=${workingDays.map((d) => byDayMap[d]).filter(Boolean).join(',')}`
-    : '';
-
-  const startIso = (settings?.start_date || todayISO()).replace(/-/g, '');
-  const events = [];
-
-  const addEvent = (uidSuffix, summary, description, hhmm, durationMin) => {
-    const p = parseHHMM(hhmm);
-    if (!p) return;
-    const startH = String(p.h).padStart(2, '0');
-    const startM = String(p.m).padStart(2, '0');
-    const endTotal = (p.totalMinutes + Math.max(5, Number(durationMin) || 15)) % (24 * 60);
-    const endH = String(Math.floor(endTotal / 60)).padStart(2, '0');
-    const endM = String(endTotal % 60).padStart(2, '0');
-
-    events.push(
-      [
-        'BEGIN:VEVENT',
-        `UID:ojt-${uidSuffix}@ojtjournal.local`,
-        `SUMMARY:${summary}`,
-        `DESCRIPTION:${description}`,
-        `DTSTART:${startIso}T${startH}${startM}00`,
-        `DTEND:${startIso}T${endH}${endM}00`,
-        `RRULE:FREQ=WEEKLY${byDayRule}`,
-        'BEGIN:VALARM',
-        'ACTION:DISPLAY',
-        `DESCRIPTION:${summary}`,
-        'TRIGGER:-PT0M',
-        'END:VALARM',
-        'END:VEVENT'
-      ].join('\r\n')
-    );
-  };
-
-  if (alarms?.break_enabled && alarms?.break_time) {
-    addEvent('break', 'OJT Break Time', 'Time for your scheduled OJT break.', alarms.break_time, alarms.break_minutes || 15);
-  }
-  if (alarms?.lunch_enabled && alarms?.lunch_time) {
-    addEvent('lunch', 'OJT Lunch Break', 'Time for your scheduled OJT lunch break.', alarms.lunch_time, settings?.lunch_minutes || 60);
-  }
-  if (alarms?.afternoon_enabled && alarms?.afternoon_time) {
-    addEvent('afternoon', 'OJT Afternoon Break', 'Time for your afternoon OJT break.', alarms.afternoon_time, alarms.afternoon_minutes || 15);
-  }
-
-  return [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//OJT Digital Journal//Break & Lunch Alarms//EN',
-    ...events,
-    'END:VCALENDAR'
-  ].join('\r\n');
+  stopBackgroundKeepAlive();
 }

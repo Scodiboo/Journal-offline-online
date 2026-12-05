@@ -4,7 +4,7 @@
  * ============================================================================
  */
 
-const CACHE_NAME = 'ojt-journal-shell-v2';
+const CACHE_NAME = 'ojt-journal-shell-v4';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',
@@ -82,9 +82,18 @@ self.addEventListener('fetch', (event) => {
 });
 
 self.addEventListener('notificationclick', (event) => {
+  const action = event.action || '';
+  const data = event.notification.data || {};
   event.notification.close();
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      clients.forEach((client) => {
+        client.postMessage({ type: 'ALARM_ACTION', action, data });
+      });
+      if (action === 'dismiss' || action === 'snooze') {
+        return;
+      }
       for (const client of clients) {
         if ('focus' in client) return client.focus();
       }
@@ -198,8 +207,12 @@ async function runSwAlarmCheck() {
         tag: `ojt-alarm-${c.kind}`,
         renotify: true,
         requireInteraction: true,
-        vibrate: [250, 120, 250, 120, 400],
-        data: { url: '/' }
+        vibrate: [500, 150, 500, 150, 500, 150, 500],
+        actions: [
+          { action: 'snooze', title: 'Snooze 5 min' },
+          { action: 'dismiss', title: 'Dismiss' }
+        ],
+        data: { url: '/', title: c.title, body: c.body }
       });
     }
   }

@@ -928,6 +928,16 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
   border-color: var(--accent);
 }
 
+.alarm-dashboard-card {
+  border-left: 4px solid var(--accent);
+}
+
+.alarm-countdown-line {
+  font-size: 14px;
+  color: var(--text-primary);
+  margin-top: 2px;
+}
+
 .entries-feed {
   display: flex;
   flex-direction: column;

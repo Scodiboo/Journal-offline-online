@@ -58,13 +58,18 @@ import {
   refreshQueueMetrics
 } from './sync.js';
 import {
-  buildBreakLunchIcs,
   defaultAlarmsForUser,
+  formatCountdownHMS,
+  getNextAlarmInfo,
+  isBackgroundKeepAliveActive,
   playAlarmChime,
+  scheduleSnoozeAlarm,
   showOsAlarmNotification,
   startAlarmScheduler,
+  startBackgroundKeepAlive,
   stopAlarmChime,
   stopAlarmScheduler,
+  stopBackgroundKeepAlive,
   syncAlarmsWithServiceWorker,
   unlockAlarmAudio
 } from './alarms.js';
@@ -103,6 +108,7 @@ const state = {
   whatIf: { extraHours: 0, missedDays: 0 },
   timer: null, // { startedAtMs, date, timeIn, breakMinutes }
   timerInterval: null,
+  alarmTickerInterval: null,
   editingEntryId: null,
   viewingEntry: null, // { entry, authorName, authorUsername, isOwn }
   draftForm: null,
@@ -324,6 +330,7 @@ async function loadUserWorkspace(userId) {
   await syncProfileSummaryMetrics(false);
   await refreshQueueMetrics();
   startLiveClockIntervalIfNeeded();
+  startAlarmCountdownTicker();
   startReminderWatcher();
 }
 
@@ -552,6 +559,7 @@ async function handleSignOut() {
   state.entries = [];
   state.pinLocked = false;
   clearInterval(state.timerInterval);
+  clearInterval(state.alarmTickerInterval);
   render();
 }
 
@@ -1024,7 +1032,7 @@ function renderDashboard() {
               }
             </p>
             <div class="meta-line tabular">
-              <span>Alarms:</span>
+              <span>Built-in alarms:</span>
               ${
                 state.alarms?.break_enabled
                   ? `<span>Break ${escapeHtml(formatTimeDisplay(state.alarms.break_time))}</span>`
@@ -1041,7 +1049,6 @@ function renderDashboard() {
                   ? `<span aria-hidden="true">·</span><span>Afternoon ${escapeHtml(formatTimeDisplay(state.alarms.afternoon_time))}</span>`
                   : ''
               }
-              <button type="button" class="link-btn" data-open-alarms="1">Set Break &amp; Lunch Alarms</button>
             </div>
           </div>
           <div class="clock-actions">
@@ -1055,6 +1062,42 @@ function renderDashboard() {
           </div>
         </div>
       </section>
+
+      <!-- Built-In Break & Lunch Alarm Bar -->
+      ${(() => {
+        const nextAlarm = getNextAlarmInfo(state.alarms, state.settings, state.entries);
+        const anyAlarmOn = Boolean(state.alarms?.break_enabled || state.alarms?.lunch_enabled || state.alarms?.afternoon_enabled);
+        const armed = isBackgroundKeepAliveActive();
+        return `
+          <section class="card alarm-dashboard-card">
+            <div class="row-between">
+              <div>
+                <p class="kicker">Built-in alarm</p>
+                <div class="alarm-countdown-line tabular" id="next-alarm-countdown">
+                  ${
+                    nextAlarm
+                      ? `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`
+                      : anyAlarmOn
+                      ? 'All scheduled alarms for today have completed.'
+                      : 'No Break or Lunch alarms turned on yet.'
+                  }
+                </div>
+              </div>
+              <div class="row-actions">
+                ${
+                  anyAlarmOn
+                    ? `<button type="button" class="btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm" id="arm-alarm-btn">
+                         ${armed ? 'Background Armed ✓' : 'Arm Background Alarm'}
+                       </button>`
+                    : ''
+                }
+                <button type="button" class="btn btn-secondary btn-sm" data-open-alarms="1">Edit Times</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="test-alarm-btn">Test Ring</button>
+              </div>
+            </div>
+          </section>
+        `;
+      })()}
 
       <!-- Quota Calculator Hero -->
       <section class="dashboard-grid">
@@ -1993,23 +2036,37 @@ function renderSettingsTab() {
             </div>
 
             <div class="grid-2">
-              <label class="check-row">
-                <input type="checkbox" name="working_days_only" ${al.working_days_only !== false ? 'checked' : ''} />
-                <span>Only alarm on working days (skip weekends/holidays)</span>
-              </label>
-              <label class="check-row">
-                <input type="checkbox" name="sound_enabled" ${al.sound_enabled !== false ? 'checked' : ''} />
-                <span>Play chime sound &amp; vibrate when alarm rings</span>
-              </label>
+              <div class="field">
+                <label for="alarm-tone">Alarm Ringtone</label>
+                <select id="alarm-tone" name="sound_tone">
+                  <option value="loud_ring" ${(al.sound_tone || 'loud_ring') === 'loud_ring' ? 'selected' : ''}>Loud Alarm Ring (Noisy Bell)</option>
+                  <option value="digital" ${al.sound_tone === 'digital' ? 'selected' : ''}>Loud Digital Beep</option>
+                  <option value="classic" ${al.sound_tone === 'classic' ? 'selected' : ''}>Classic Dual Bell</option>
+                  <option value="chime" ${al.sound_tone === 'chime' ? 'selected' : ''}>Gentle Chime</option>
+                </select>
+              </div>
+              <div class="stack-xs">
+                <label class="check-row">
+                  <input type="checkbox" name="working_days_only" ${al.working_days_only !== false ? 'checked' : ''} />
+                  <span>Only alarm on working days</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" name="sound_enabled" ${al.sound_enabled !== false ? 'checked' : ''} />
+                  <span>Play loud alarm &amp; vibrate when ringing</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" name="keep_alive" ${al.keep_alive !== false ? 'checked' : ''} />
+                  <span>Keep app persistent in background (auto-arms on tap)</span>
+                </label>
+              </div>
             </div>
 
             <div class="row-actions">
-              <button type="submit" class="btn btn-primary">Save Break &amp; Lunch Alarms</button>
+              <button type="submit" class="btn btn-primary">Save &amp; Arm Built-In Alarms</button>
               <button type="button" class="btn btn-secondary" id="enable-browser-notif-btn">Allow Alarm Notifications</button>
-              <button type="button" class="btn btn-secondary" id="test-alarm-btn">Test Alarm</button>
-              <button type="button" class="btn btn-ghost" id="export-alarm-ics-btn">Add to Phone Calendar (.ics)</button>
+              <button type="button" class="btn btn-secondary" id="test-alarm-btn">Test Loud Ring</button>
             </div>
-            <p class="field-hint">Tip: Keep this tab open in the background or install the app to ring while you use other websites. For alerts even when your browser is completely closed on iPhone/Android, tap "Add to Phone Calendar (.ics)".</p>
+            <p class="field-hint">Built-in alarms ring loudly and continuously (up to 5 minutes until dismissed or snoozed) with vibration and notifications while you use other websites or apps. Keep this tab open or minimized in the background.</p>
           </form>
 
           <form id="schedule-settings-form" class="card stack-md">
@@ -2337,7 +2394,10 @@ function renderOverlays() {
             </div>
           </div>
           <p class="text-base">${escapeHtml(a.body)}</p>
-          <button type="button" class="btn btn-primary btn-full" id="dismiss-alarm-btn">Dismiss Alarm</button>
+          <div class="row-actions">
+            <button type="button" class="btn btn-primary" id="dismiss-alarm-btn">Dismiss Alarm</button>
+            <button type="button" class="btn btn-secondary" id="snooze-alarm-btn">Snooze 5 min</button>
+          </div>
         </div>
       </div>
     `;
@@ -2470,6 +2530,18 @@ function startLiveClockIntervalIfNeeded() {
   }, 1000);
 }
 
+function startAlarmCountdownTicker() {
+  clearInterval(state.alarmTickerInterval);
+  state.alarmTickerInterval = setInterval(() => {
+    const el = document.getElementById('next-alarm-countdown');
+    if (!el || !state.alarms) return;
+    const nextAlarm = getNextAlarmInfo(state.alarms, state.settings, state.entries);
+    if (nextAlarm) {
+      el.innerHTML = `Next: <strong>${escapeHtml(nextAlarm.title)}</strong> at ${escapeHtml(nextAlarm.timeLabel)} · in ${formatCountdownHMS(nextAlarm.remainingMs)}`;
+    }
+  }, 1000);
+}
+
 function startReminderWatcher() {
   if (!state.user) return;
   startAlarmScheduler({
@@ -2480,6 +2552,14 @@ function startReminderWatcher() {
     onTrigger: (item) => {
       state.activeAlarmAlert = item;
       render();
+    },
+    onArmedChange: () => {
+      const btn = document.getElementById('arm-alarm-btn');
+      if (btn) {
+        const armed = isBackgroundKeepAliveActive();
+        btn.textContent = armed ? 'Background Armed ✓' : 'Arm Background Alarm';
+        btn.className = `btn ${armed ? 'btn-secondary' : 'btn-primary'} btn-sm`;
+      }
     }
   });
 }
@@ -2774,6 +2854,39 @@ function attachGlobalListeners() {
       stopAlarmChime();
       state.activeAlarmAlert = null;
       renderOverlays();
+      return;
+    }
+
+    if (target.id === 'snooze-alarm-btn' && state.activeAlarmAlert) {
+      const current = state.activeAlarmAlert;
+      state.activeAlarmAlert = null;
+      scheduleSnoozeAlarm(current, 5, state.alarms, (item) => {
+        state.activeAlarmAlert = item;
+        render();
+      });
+      showToast('Alarm snoozed for 5 minutes.', 'info');
+      render();
+      return;
+    }
+
+    if (target.id === 'arm-alarm-btn') {
+      if (isBackgroundKeepAliveActive()) {
+        stopBackgroundKeepAlive();
+        showToast('Background keep-alive paused.', 'info');
+      } else {
+        const ok = await startBackgroundKeepAlive();
+        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+          await Notification.requestPermission();
+        }
+        startReminderWatcher();
+        showToast(
+          ok
+            ? 'Built-in alarm armed! Keep this tab open or installed to ring in background.'
+            : 'Alarm sound unlocked.',
+          'success'
+        );
+      }
+      render();
       return;
     }
 
@@ -3106,29 +3219,27 @@ function attachGlobalListeners() {
 
     if (target.id === 'test-alarm-btn') {
       unlockAlarmAudio();
+      if (state.alarms?.keep_alive !== false) {
+        await startBackgroundKeepAlive();
+      }
       if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
         await Notification.requestPermission();
       }
-      playAlarmChime(8000);
-      await showOsAlarmNotification('Test Break & Lunch Alarm', 'Your OJT Break & Lunch alarm sound and banner are working!', 'ojt-alarm-test');
+      const toneSelect = document.getElementById('alarm-tone');
+      const tone = (toneSelect instanceof HTMLSelectElement ? toneSelect.value : null) || state.alarms?.sound_tone || 'loud_ring';
+      playAlarmChime(12000, tone);
+      try {
+        navigator.vibrate?.([500, 150, 500, 150, 500]);
+      } catch {
+        // ignore
+      }
+      await showOsAlarmNotification('Test Break & Lunch Alarm', 'Your loud built-in OJT alarm is ringing!', 'ojt-alarm-test');
       state.activeAlarmAlert = {
         kind: 'test',
         title: 'Test Alarm Ringing',
-        body: 'Your break & lunch alarm sound and notification are working!'
+        body: 'Your loud built-in alarm is ringing! Tap Dismiss Alarm to stop it.'
       };
       renderOverlays();
-      return;
-    }
-
-    if (target.id === 'export-alarm-ics-btn') {
-      const al = state.alarms || defaultAlarmsForUser(state.user?.id);
-      if (!al.break_enabled && !al.lunch_enabled && !al.afternoon_enabled) {
-        showToast('Enable at least one Break or Lunch alarm and save first.', 'error');
-        return;
-      }
-      const ics = buildBreakLunchIcs(al, state.settings);
-      downloadBlob(new Blob([ics], { type: 'text/calendar;charset=utf-8' }), 'ojt-break-lunch-alarms.ics');
-      showToast('Calendar alarm file downloaded! Open it to add to your phone Calendar.', 'success');
       return;
     }
 
@@ -3238,16 +3349,26 @@ function attachGlobalListeners() {
         afternoon_minutes: Math.max(1, Number(fd.get('afternoon_minutes') || 15)),
         working_days_only: fd.get('working_days_only') === 'on',
         sound_enabled: fd.get('sound_enabled') === 'on',
+        sound_tone: String(fd.get('sound_tone') || 'loud_ring'),
+        keep_alive: fd.get('keep_alive') === 'on',
         updated_at: new Date().toISOString()
       };
       state.alarms = nextAlarms;
       await kvSet(`alarms:${state.user.id}`, nextAlarms);
 
-      if ((nextAlarms.break_enabled || nextAlarms.lunch_enabled || nextAlarms.afternoon_enabled) && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      const anyEnabled = nextAlarms.break_enabled || nextAlarms.lunch_enabled || nextAlarms.afternoon_enabled;
+      if (anyEnabled && nextAlarms.keep_alive) {
+        await startBackgroundKeepAlive();
+      } else {
+        stopBackgroundKeepAlive();
+      }
+
+      if (anyEnabled && typeof Notification !== 'undefined' && Notification.permission === 'default') {
         await Notification.requestPermission();
       }
       startReminderWatcher();
-      showToast('Break & lunch alarms saved!', 'success');
+      startAlarmCountdownTicker();
+      showToast(anyEnabled ? 'Built-in alarms saved & armed!' : 'Alarm settings saved!', 'success');
       render();
       return;
     }
@@ -3523,10 +3644,31 @@ async function bootstrap() {
     render();
   });
 
-  // Register Service Worker for offline PWA capability
+  // Register Service Worker for offline PWA capability & notification button actions
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/service-worker.js').catch(() => {
       // Service worker registration optional in unsupported sandboxes
+    });
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type === 'ALARM_ACTION') {
+        if (event.data.action === 'dismiss') {
+          stopAlarmChime();
+          state.activeAlarmAlert = null;
+          renderOverlays();
+        } else if (event.data.action === 'snooze') {
+          const item = state.activeAlarmAlert || {
+            kind: 'snooze',
+            title: event.data.data?.title || 'OJT Break Alarm',
+            body: event.data.data?.body || 'Snoozed OJT alarm is ringing!'
+          };
+          state.activeAlarmAlert = null;
+          scheduleSnoozeAlarm(item, 5, state.alarms, (triggered) => {
+            state.activeAlarmAlert = triggered;
+            render();
+          });
+          render();
+        }
+      }
     });
   }
 
